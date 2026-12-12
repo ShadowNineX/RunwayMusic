@@ -80,7 +80,7 @@ place, preserving existing lines and line endings.
 ## Checking that it works
 
 * `UE4SS.log` in `Runway\Binaries\Win64\` shows
-  `[RunwayMusic] v0.2.1 started (capture rc=0)`, then `hooked effectsController_C:ReceiveTick`,
+  `[RunwayMusic] v<version> started (capture rc=0)`, then `hooked effectsController_C:ReceiveTick`,
   then `reactor resolved (effectsController_C)` once the level is up. A schema
   problem instead logs `effectsController_C.beatValue was not found`.
 * `Mods\mods.txt` contains `RunwayMusic : 1`, and `Mods\RunwayMusic\` contains
@@ -204,5 +204,6 @@ These are deliberate trade-offs after an external code review; none blocks norma
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
 
 

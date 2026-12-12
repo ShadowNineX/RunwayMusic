@@ -17,7 +17,9 @@
 #include <Mod/CppUserModBase.hpp>
 
 #include <DynamicOutput/Output.hpp>
+#include <Unreal/AActor.hpp>
 #include <Unreal/FProperty.hpp>
+#include <Unreal/Hooks.hpp>
 #include <Unreal/TArray.hpp>
 #include <Unreal/UClass.hpp>
 #include <Unreal/UFunction.hpp>
@@ -108,6 +110,7 @@ struct Globals
     uint32_t beats_fired = 0;
     uint32_t writes = 0;
     bool schema_logged = false;
+    bool announced_system = false;
 };
 
 Globals g{};
@@ -352,6 +355,7 @@ auto apply_suppression() -> void
 
 auto restore_vanilla(bool notify) -> void
 {
+    g.announced_system = false;
     if (!g.gate.captured)
     {
         return;
@@ -394,6 +398,16 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
     {
         return;
     }
+
+    // F9 edge detection. Done here, on the game thread, because this hook is the
+    // only callback we can guarantee is alive; UE4SS's on_update is not.
+    static bool toggle_was_down = false;
+    const bool toggle_down = (::GetAsyncKeyState(kToggleVirtualKey) & 0x8000) != 0;
+    if (toggle_down && !toggle_was_down)
+    {
+        g.pending_toggles.fetch_add(1, std::memory_order_relaxed);
+    }
+    toggle_was_down = toggle_down;
 
     if (g.reactor_instance != reactor)
     {
@@ -440,8 +454,14 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
     // Entering or continuing ownership: snapshot once per transition, then keep
     // the mute/gates asserted every tick (cheap float writes) so a song change's
     // FadeIn or a re-read analyzer row cannot leak in-game beats.
+    const bool newly_active = !g.announced_system;
     capture_gate_snapshot();
     apply_suppression();
+    if (newly_active)
+    {
+        g.announced_system = true;
+        log(STR("[RunwayMusic] mode: system audio (in-game music muted)\n"));
+    }
 
     RunwayFrame frame{};
     const int32_t polled = runway_music_poll(&frame);
@@ -574,6 +594,24 @@ auto release_tick_hook() -> void
     }
 }
 
+/// Game-thread bootstrap: the reactor class only exists after its level loads,
+/// so this is the first moment we can find and hook its ReceiveTick.
+auto on_actor_begin_play(Unreal::AActor* actor) -> void
+{
+    if (!actor || g.tick_hook >= 0 || g.shutdown.load(std::memory_order_acquire))
+    {
+        return;
+    }
+
+    auto* cls = find_reactor_class();
+    if (!cls || actor->GetClassPrivate() != cls)
+    {
+        return;
+    }
+
+    ensure_tick_hook();
+}
+
 // ---------------------------------------------------------------- lifecycle
 
 class RunwayMusicMod final : public RC::CppUserModBase
@@ -624,58 +662,62 @@ public:
 
     auto on_unreal_init() -> void override
     {
-        // May run before the level's Blueprint class exists; on_update retries.
-        ensure_tick_hook();
+        // UE4SS installs the BeginPlay detour (HookBeginPlay=1 in this install),
+        // so this fires on the game thread for every actor and lets us register
+        // the ReceiveTick hook exactly when the reactor class is loaded.
+        Unreal::Hook::RegisterBeginPlayPreCallback(&on_actor_begin_play);
+        log(STR("[RunwayMusic] begin-play bootstrap registered\n"));
     }
 
     auto on_update() -> void override
     {
-        // Edge-detected hotkey. Only atomics cross to the game thread.
-        const bool down = (::GetAsyncKeyState(kToggleVirtualKey) & 0x8000) != 0;
-        if (down && !m_toggle_was_down)
-        {
-            g.pending_toggles.fetch_add(1, std::memory_order_relaxed);
-        }
-        m_toggle_was_down = down;
-
         if (g.shutdown.load(std::memory_order_acquire))
         {
             return;
         }
 
-        if (!ensure_tick_hook())
+        // Fallback in case BeginPlay never reaches us (e.g. a mod already loaded
+        // before the first level). Also keeps capture recovery alive.
+        static bool logged_update = false;
+        if (!logged_update)
+        {
+            logged_update = true;
+            log(STR("[RunwayMusic] update loop alive\n"));
+        }
+        ensure_tick_hook();
+        retry_capture_if_needed();
+    }
+
+private:
+    auto retry_capture_if_needed() -> void
+    {
+        if (g.audio_ok.load(std::memory_order_relaxed))
         {
             return;
         }
 
-        // Retry capture a few seconds after a failure so the mod heals without a
-        // restart, but never leave the game muted while capture is down.
-        if (!g.audio_ok.load(std::memory_order_relaxed))
+        using clock = std::chrono::steady_clock;
+        const int64_t now =
+            std::chrono::duration_cast<std::chrono::milliseconds>(clock::now().time_since_epoch())
+                .count();
+        if (now < m_next_audio_retry_ms)
         {
-            using clock = std::chrono::steady_clock;
-            const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    clock::now().time_since_epoch())
-                                    .count();
-            if (now >= m_next_audio_retry_ms)
-            {
-                m_next_audio_retry_ms = now + kAudioRetryMs;
-                const int32_t result = runway_music_start();
-                g.audio_ok.store(result == 0, std::memory_order_release);
-                if (result != 0)
-                {
-                    log_string(L"[RunwayMusic] capture retry failed: " + audio_error_string() +
-                               L"\n");
-                }
-                else
-                {
-                    log(STR("[RunwayMusic] capture recovered\n"));
-                }
-            }
+            return;
+        }
+
+        m_next_audio_retry_ms = now + kAudioRetryMs;
+        const int32_t result = runway_music_start();
+        g.audio_ok.store(result == 0, std::memory_order_release);
+        if (result != 0)
+        {
+            log_string(L"[RunwayMusic] capture retry failed: " + audio_error_string() + L"\n");
+        }
+        else
+        {
+            log(STR("[RunwayMusic] capture recovered\n"));
         }
     }
 
-private:
-    bool m_toggle_was_down = false;
     bool m_shutdown_done = false;
     int64_t m_next_audio_retry_ms = 0;
 };
@@ -712,3 +754,6 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
         RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
     }
 }
+
+
+
