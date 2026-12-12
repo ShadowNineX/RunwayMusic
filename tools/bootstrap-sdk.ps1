@@ -55,7 +55,12 @@ if ($LASTEXITCODE -ne 0) { throw 'git checkout of the pinned commit failed.' }
 
 Write-Step 'Updating submodules (HTTPS rewrite for SSH URLs)'
 # RE-UE4SS declares its submodules with git@github.com: URLs; CI has no SSH keys.
-& git -C $ue4ssRoot -c url."https://github.com/".insteadOf="git@github.com:" submodule update --init --recursive --depth 1
+# The rewrite must live in the clone's config so the submodule child processes
+# inherit it (`git -c` is not propagated to `git submodule` children).
+& git -C $ue4ssRoot config url."https://github.com/".insteadOf "git@github.com:"
+& git -C $ue4ssRoot config --add url."https://github.com/".insteadOf "ssh://git@github.com/"
+if ($LASTEXITCODE -ne 0) { throw 'could not configure the HTTPS rewrite.' }
+& git -C $ue4ssRoot submodule update --init --recursive --depth 1
 if ($LASTEXITCODE -ne 0) { throw 'submodule update failed.' }
 
 Write-Step 'Preparing pinned third-party headers'
@@ -70,3 +75,4 @@ Write-Step 'SDK ready'
 Write-Host "    source: $ue4ssRoot"
 Write-Host "    headers: $(Join-Path $repoRoot 'build\ue4ss-headers')"
 Write-Host "    import lib: $(Join-Path $repoRoot 'build\ue4ss-v3.0.1\Output\Game__Shipping__Win64\bin\UE4SS.lib')"
+
