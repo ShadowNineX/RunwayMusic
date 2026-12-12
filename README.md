@@ -148,6 +148,37 @@ bootstraps the SDK, builds `--features ue4ss`, asserts the `start_mod` /
 `SDK/`, `build/`, `target/` and `artifacts/` are generated and ignored by git;
 `tools/bootstrap-sdk.ps1` recreates the first two from the pinned public commits.
 
+## Releasing
+
+Releases are tag-driven; there is no manual upload step.
+
+```powershell
+pwsh -File scripts\release.ps1 -Version 0.3.0
+```
+
+That bumps `Cargo.toml` (and refreshes `Cargo.lock`), runs `scripts\verify.ps1`,
+commits `RunwayMusic 0.3.0`, creates the annotated tag `v0.3.0`, and pushes branch + tag.
+The `release` workflow then:
+
+1. rejects the tag unless it is `vX.Y.Z` **and** equals `Cargo.toml`'s version,
+2. bootstraps the SDK and runs the full gate (`scripts\verify.ps1`),
+3. builds the mod, stages `artifacts\RunwayMusic`, and zips it as
+   `RunwayMusic-vX.Y.Z.zip` with a `.sha256` alongside,
+4. publishes a GitHub Release with generated notes and those two assets.
+
+Prefer doing it by hand? Bump the version, commit, then:
+
+```powershell
+git tag v0.3.0
+git push origin main --tags
+```
+
+The mod's runtime version comes from `CARGO_PKG_VERSION` (injected into the C++
+bridge by `build.rs`), so the tag, the crate version and `[RunwayMusic] v…` in
+`UE4SS.log` cannot drift apart. Re-running `release.ps1` with the same version is
+refused; use `-NoPush` to stop before touching the remote, or `-SkipVerify` only
+when CI will run immediately afterwards.
+
 ## Where the game logic lives
 
 The reverse-engineering notes — assets, `radio_C` beat pipeline,

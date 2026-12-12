@@ -37,6 +37,12 @@
 
 #include "runway_music_bridge.h"
 
+// Injected by build.rs from CARGO_PKG_VERSION; the fallback keeps standalone
+// bridge compiles working.
+#ifndef RUNWAY_MUSIC_VERSION
+#define RUNWAY_MUSIC_VERSION L"0.0.0-dev"
+#endif
+
 using namespace RC;
 
 namespace
@@ -465,7 +471,7 @@ public:
     RunwayMusicMod()
     {
         ModName = STR("RunwayMusic");
-        ModVersion = STR("0.2.0");
+        ModVersion = RUNWAY_MUSIC_VERSION;
         ModDescription = STR("System audio drives Neodash light reactions");
         ModAuthors = STR("RunwayMusic");
     }
@@ -479,7 +485,7 @@ public:
     auto on_program_start() -> void override
     {
         const int32_t result = runway_music_start();
-        Output::send(STR("[RunwayMusic] audio engine start rc={} abi={}\n"), result, runway_music_abi_version());
+        Output::send(STR("[RunwayMusic] v{} audio engine start rc={} abi={}\n"), ModVersion, result, runway_music_abi_version());
     }
 
     auto on_unreal_init() -> void override
@@ -513,6 +519,8 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
 {
     delete static_cast<RunwayMusicMod*>(mod);
 }
+
+
 
 
 

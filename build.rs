@@ -28,9 +28,14 @@ fn main() {
     }
 
     let mut build = cc::Build::new();
+    // Keep the mod's self-reported version in lockstep with Cargo.toml, so a
+    // release tag, the crate version and the UE4SS.log line always agree.
+    let mod_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_string());
+    let mod_version_literal = format!("L\"{}\"", mod_version);
     build
         .cpp(true)
         .include(&bridge)
+        .define("RUNWAY_MUSIC_VERSION", Some(mod_version_literal.as_str()))
         .define("UE_BUILD_SHIPPING", "1")
         .define("PLATFORM_WINDOWS", "1")
         .define("PLATFORM_MICROSOFT", "1")
