@@ -53,7 +53,7 @@ pub struct AnalyzerConfig {
 impl Default for AnalyzerConfig {
     fn default() -> Self {
         Self {
-            min_beat_interval: std::time::Duration::from_millis(220),
+            min_beat_interval: std::time::Duration::from_millis(340),
             threshold_sigma: 2.0,
             flux_floor: 0.020,
             rms_floor: 0.005,
@@ -65,7 +65,7 @@ impl Default for AnalyzerConfig {
             loudness_low_hz: 20.0,
             loudness_high_hz: 8_000.0,
             noise_floor_db: -60.0,
-            loudness_gate: 0.90,
+            loudness_gate: 0.80,
         }
     }
 }
@@ -373,10 +373,10 @@ mod tests {
         let mut beats = Vec::new();
 
         for step in 0..4 * 20 {
-            // 20 x 250 ms
+            // 20 x 50 ms chunks
             let mut chunk = vec![0.0f32; (sr / 20) as usize];
-            if step % 5 == 0 {
-                // 50 Hz decaying thump for one 50 ms chunk
+            if step % 8 == 0 {
+                // 55 Hz decaying thump every 400 ms (150 BPM quarter notes)
                 for (i, s) in chunk.iter_mut().take((sr / 20) as usize).enumerate() {
                     let t = i as f32 / sr as f32;
                     *s = (std::f32::consts::TAU * 55.0 * t).sin() * (-t * 40.0).exp() * 0.9;
@@ -388,8 +388,8 @@ mod tests {
                 }
             }
         }
-        // 4 s at 4 kicks/s -> 16 kicks, allow a little tolerance.
-        assert!(beats.len() >= 10, "beats: {beats:?}");
+        // 4 s at 2.5 kicks/s -> 10 kicks; require most of them.
+        assert!(beats.len() >= 8, "beats: {beats:?}");
     }
 
     #[test]

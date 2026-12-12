@@ -208,7 +208,7 @@ Steam so the game inherits them) and relaunch:
 | Variable | Default | Range | Effect |
 | --- | --- | --- | --- |
 | `RUNWAY_MUSIC_EXCLUDE_SELF` | `1` | 0/1 | Capture system audio **excluding this game** (process loopback). `0` captures the device mix, game audio included |
-| `RUNWAY_MUSIC_MIN_INTERVAL_MS` | `220` | 20-1000 | Minimum spacing between beats (the game uses 100-500 ms per song) |
+| `RUNWAY_MUSIC_MIN_INTERVAL_MS` | `340` | 20-1000 | Minimum spacing between beats (the game uses 100-500 ms per song) |
 | `RUNWAY_MUSIC_SIGMA` | `2.0` | 0.5-5 | Adaptive threshold multiplier; lower = more beats |
 | `RUNWAY_MUSIC_FLUX_FLOOR` | `0.020` | 0.0005-0.2 | Absolute onset floor; lower = quieter hits count |
 | `RUNWAY_MUSIC_RMS_FLOOR` | `0.005` | 0.0002-0.2 | Loudness gate; lower = reacts to quiet passages |
@@ -253,6 +253,9 @@ cooked asset, so the geometry is env-tunable and defaults to the measured 48 ban
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
+
+
 
 
 
