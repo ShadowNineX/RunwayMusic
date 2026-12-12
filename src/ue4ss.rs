@@ -21,8 +21,12 @@ pub extern "C" fn start_mod() -> *mut c_void {
     unsafe { rm_bridge_start() }
 }
 
+/// # Safety
+///
+/// mod_object must be the pointer returned by [start_mod], passed exactly
+/// once. UE4SS owns that contract.
 #[no_mangle]
-pub extern "C" fn uninstall_mod(mod_object: *mut c_void) {
+pub unsafe extern "C" fn uninstall_mod(mod_object: *mut c_void) {
     // SAFETY: `mod_object` came from `start_mod`, is only released once by UE4SS,
     // and is never dereferenced on the Rust side.
     unsafe { rm_bridge_uninstall(mod_object) }

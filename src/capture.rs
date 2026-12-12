@@ -12,8 +12,8 @@ use std::collections::VecDeque;
 use std::error::Error;
 
 use wasapi::{
-    initialize_mta, AudioCaptureClient, AudioClient, DeviceEnumerator, Direction, Handle,
-    SampleType, StreamMode, WasapiError,
+    deinitialize, initialize_mta, AudioCaptureClient, AudioClient, DeviceEnumerator, Direction,
+    Handle, SampleType, StreamMode, WasapiError,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -64,9 +64,10 @@ pub struct LoopbackCapture {
 
 impl LoopbackCapture {
     /// Open loopback capture on the current default render device.
+    ///
+    /// The caller owns the COM apartment (see [ComApartment]); this function
+    /// does not initialize or deinitialize COM itself.
     pub fn new() -> Result<Self> {
-        initialize_mta().ok()?;
-
         let enumerator = DeviceEnumerator::new()?;
         let device = enumerator.get_default_device(Direction::Render)?;
         let mut client = device.get_iaudioclient()?;
@@ -241,6 +242,36 @@ fn downmix(
             sum += sample;
         }
         out.push((sum / channels as f32).clamp(-1.0, 1.0));
+    }
+}
+
+/// RAII COM apartment for the capture thread.
+///
+/// wasapi never initializes COM itself and its deinitialize must run after
+/// every WASAPI object created in the apartment has been dropped, so the guard
+/// is declared before the capture stream and therefore dropped after it.
+pub struct ComApartment {
+    active: bool,
+}
+
+impl ComApartment {
+    /// Initialize a multi-threaded apartment on the current thread.
+    pub fn mta() -> Result<Self> {
+        let hr = initialize_mta();
+        if hr.is_err() {
+            return Err(format!("CoInitializeEx(MTA) failed: {hr:?}").into());
+        }
+        Ok(Self { active: true })
+    }
+}
+
+impl Drop for ComApartment {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: balances this thread's initialize_mta; all WASAPI objects
+            // created in the apartment are dropped before this guard.
+            unsafe { deinitialize() };
+        }
     }
 }
 

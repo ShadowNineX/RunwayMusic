@@ -1,39 +1,41 @@
 // UE4SS v3.0.1 mod bridge for RunwayMusic.
 //
-// Owns no audio logic: the Rust side of this DLL captures the Windows system
-// audio and publishes a small lock-free frame. This file only:
-//   1. runs on a game-thread hook (actor tick) so UObject access is legal,
+// Owns no audio logic: the Rust half of this DLL captures the Windows system
+// audio and publishes a lock-free frame. This file only:
+//   1. hooks `effectsController_C:ReceiveTick` so all UObject work happens on the
+//      game thread (no dependency on UE4SS's optional AActorTick detour),
 //   2. toggles between "system audio" and "in-game music" (F9),
-//   3. writes `effectsController_C.beatValue` (which the game's own tick copies
-//      into every decor material's `beat` scalar),
+//   3. writes `effectsController_C.beatValue` (the game's own tick copies it into
+//      every decor material's `beat` scalar) and zeros the track visualizer bands,
 //   4. fires `onSoftBeat` / `onHardBeat` for the dome flash, car pulse and
 //      hard-beat materials.
 //
-// While system audio is active the game's own `radio_C` is silenced and its
-// onset/loudness gates are pushed out of reach, so only the system mix drives
-// the lights.
+// While system audio is active the game's `radio_C` is silenced and its
+// onset/loudness gates are pushed out of reach, so only the system mix drives the
+// lights. Everything is runtime state; nothing on disk is modified.
 
 #include <Mod/CppUserModBase.hpp>
 
 #include <DynamicOutput/Output.hpp>
-#include <Unreal/AActor.hpp>
 #include <Unreal/FProperty.hpp>
-#include <Unreal/Hooks.hpp>
-#include <Unreal/Property/FNumericProperty.hpp>
-#include <Unreal/Property/FObjectProperty.hpp>
-#include <Unreal/Property/FStructProperty.hpp>
+#include <Unreal/TArray.hpp>
 #include <Unreal/UClass.hpp>
 #include <Unreal/UFunction.hpp>
+#include <Unreal/UFunctionStructs.hpp>
 #include <Unreal/UObject.hpp>
 #include <Unreal/UObjectGlobals.hpp>
-#include <Unreal/TArray.hpp>
 #include <Unreal/UScriptStruct.hpp>
+#include <Unreal/Property/FArrayProperty.hpp>
+#include <Unreal/Property/FObjectProperty.hpp>
+#include <Unreal/Property/FStructProperty.hpp>
+#include <Unreal/Property/FNumericProperty.hpp>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 #include "runway_music_bridge.h"
 
@@ -53,6 +55,7 @@ constexpr float kMaxValue = 10.0f;        // matches radio_C's `beatValue = 10`
 constexpr float kSuppressedThreshold = 1.0e6f;
 constexpr uint32_t kStatusLogTicks = 900; // ~15 s at 60 fps
 constexpr int kToggleVirtualKey = 0x78;   // VK_F9
+constexpr int64_t kAudioRetryMs = 2000;
 
 // Declared locally so this translation unit never pulls <Windows.h>, which would
 // define TCHAR as char without UNICODE and break UE4SS's string types.
@@ -61,163 +64,91 @@ extern "C" __declspec(dllimport) short __stdcall GetAsyncKeyState(int virtual_ke
 // `musicParameters` row fields on radio_C.currentAnalyzerParameters. The suffix
 // hashes are part of the cooked property names (UE4 blueprint struct mangling).
 constexpr const wchar_t* kGateFloatProps[] = {
-    STR("onsetStrengthThreshold_8_F331F1F441E00727DE578EA5660A1BA9"),
-    STR("loudnessNormalizedThreshold_10_A7900A414D13E984D8DBB285E48BF65C"),
-    STR("onsetLoudnessThreshold_27_52B112BE48D09461CE1D5B91C6E1D9A6"),
-    STR("softbeatOnsetStrengthThreshold_30_A4BE954D4C7D5C34FCB565A8E4B09B62"),
-    STR("softbeatLoudnessThreshold_32_63BBE8B149748E1357C4A5B88B9B27AC"),
+    L"onsetStrengthThreshold_8_F331F1F441E00727DE578EA5660A1BA9",
+    L"loudnessNormalizedThreshold_10_A7900A414D13E984D8DBB285E48BF65C",
+    L"onsetLoudnessThreshold_27_52B112BE48D09461CE1D5B91C6E1D9A6",
+    L"softbeatOnsetStrengthThreshold_30_A4BE954D4C7D5C34FCB565A8E4B09B62",
+    L"softbeatLoudnessThreshold_32_63BBE8B149748E1357C4A5B88B9B27AC",
 };
 constexpr const wchar_t* kGateBoolProps[] = {
-    STR("usesLoudness_1_941D1A9047F74E26A4807C8A8F3750CC"),
-    STR("usesOnset_3_5340E755426C34DB5DDDD88C0D9DF111"),
+    L"usesLoudness_1_941D1A9047F74E26A4807C8A8F3750CC",
+    L"usesOnset_3_5340E755426C34DB5DDDD88C0D9DF111",
 };
+constexpr const wchar_t* kReactorClassPath =
+    L"/Game/audio/effectsController.effectsController_C";
 
-struct RadioGateState
+struct GateSnapshot
 {
     bool captured = false;
     float floats[std::size(kGateFloatProps)]{};
     uint8_t bools[std::size(kGateBoolProps)]{};
     float volume_multiplier = 1.0f;
-    bool volume_captured = false;
 };
 
 struct Globals
 {
-    std::atomic<Unreal::UClass*> reactor_class{nullptr};
-    std::atomic<uint32_t> last_beat_seq{0};
-    std::atomic<float> value{kMinValue};
-    std::atomic<int64_t> last_tick_ns{0};
-    std::atomic<uint32_t> beats{0};
-    std::atomic<uint32_t> writes{0};
-    std::atomic<uint32_t> ticks{0};
-    std::atomic<bool> announced{false};
+    // Cross-thread signals.
+    std::atomic<uint32_t> pending_toggles{0};
+    std::atomic<bool> requested_system_audio{true};
+    std::atomic<bool> audio_ok{false};
+    std::atomic<bool> shutdown{false};
 
-    // Game thread only.
+    // Game-thread state.
     Unreal::UObject* reactor_instance = nullptr;
     Unreal::UObject* radio = nullptr;
     Unreal::UObject* radio_music = nullptr;
-    RadioGateState gate{};
-    bool mode_applied = false;
-    uint32_t reapply_counter = 0;
+    Unreal::UFunction* tick_function = nullptr;
+    int32_t tick_hook = -1;
+    GateSnapshot gate{};
+    float value = kMinValue;
+    int64_t last_tick_ns = 0;
+    uint32_t last_beat_count = 0;
+    bool beat_baseline = false;
+    uint32_t status_ticks = 0;
+    uint32_t beats_fired = 0;
+    uint32_t writes = 0;
+    bool schema_logged = false;
 };
 
 Globals g{};
-
-// Written by the input thread, consumed by the game thread.
-std::atomic<uint32_t> g_pending_toggles{0};
-std::atomic<bool> g_system_mode{true};
 
 auto log(const wchar_t* message) -> void
 {
     Output::send(message);
 }
 
-auto resolve_reactor_class(Unreal::UObject* actor) -> Unreal::UClass*
+auto log_string(const std::wstring& message) -> void
 {
-    auto* class_ptr = g.reactor_class.load(std::memory_order_acquire);
-    if (class_ptr)
-    {
-        return class_ptr;
-    }
-
-    auto* found = Unreal::UObjectGlobals::FindFirstOf(STR("effectsController_C"));
-    if (!found)
-    {
-        return nullptr;
-    }
-
-    class_ptr = found->GetClassPrivate();
-    if (!class_ptr || actor->GetClassPrivate() != class_ptr)
-    {
-        return nullptr;
-    }
-
-    g.reactor_class.store(class_ptr, std::memory_order_release);
-    log(STR("[RunwayMusic] reactor resolved (effectsController_C)\n"));
-    return class_ptr;
+    Output::send(message.c_str());
 }
 
-auto radio_gate_struct(Unreal::UObject* radio) -> void*
+auto audio_error_string() -> std::wstring
 {
-    return radio->GetValuePtrByPropertyNameInChain<void>(STR("currentAnalyzerParameters"));
+    wchar_t buffer[512]{};
+    const size_t len = runway_music_last_error(
+        reinterpret_cast<uint8_t*>(buffer), (sizeof(buffer) / sizeof(wchar_t)) - 1);
+    if (len == 0)
+    {
+        return L"unknown error";
+    }
+    return std::wstring(buffer, buffer + len / sizeof(wchar_t));
 }
 
-auto set_radio_gates(Unreal::UObject* radio, bool suppress) -> void
+// ---------------------------------------------------------------- reflection
+
+auto find_reactor_class() -> Unreal::UClass*
 {
-    if (!suppress && !g.gate.captured)
+    auto* cls = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(
+        nullptr, nullptr, kReactorClassPath);
+    if (cls)
     {
-        return;
+        return cls;
     }
-
-    auto* struct_ptr = radio_gate_struct(radio);
-    auto* struct_prop = radio->GetPropertyByNameInChain(STR("currentAnalyzerParameters"));
-    if (!struct_ptr || !struct_prop)
+    if (auto* instance = Unreal::UObjectGlobals::FindFirstOf(L"effectsController_C"))
     {
-        return;
+        return instance->GetClassPrivate();
     }
-
-    auto* script_struct = static_cast<Unreal::FStructProperty*>(struct_prop)->GetStruct();
-    if (!script_struct)
-    {
-        return;
-    }
-
-    for (size_t index = 0; index < std::size(kGateFloatProps); ++index)
-    {
-        auto* prop = static_cast<Unreal::FNumericProperty*>(script_struct->GetPropertyByNameInChain(kGateFloatProps[index]));
-        if (!prop)
-        {
-            continue;
-        }
-        auto* value = prop->ContainerPtrToValuePtr<float>(struct_ptr);
-        if (!value)
-        {
-            continue;
-        }
-        if (!suppress)
-        {
-            *value = g.gate.floats[index];
-        }
-        else if (!g.gate.captured)
-        {
-            g.gate.floats[index] = *value;
-        }
-        if (suppress)
-        {
-            *value = kSuppressedThreshold;
-        }
-    }
-
-    for (size_t index = 0; index < std::size(kGateBoolProps); ++index)
-    {
-        auto* prop = script_struct->GetPropertyByNameInChain(kGateBoolProps[index]);
-        if (!prop)
-        {
-            continue;
-        }
-        auto* value = prop->ContainerPtrToValuePtr<uint8_t>(struct_ptr);
-        if (!value)
-        {
-            continue;
-        }
-        if (suppress)
-        {
-            if (!g.gate.captured)
-            {
-                g.gate.bools[index] = *value;
-            }
-            *value = 0;
-        }
-        else
-        {
-            *value = g.gate.bools[index];
-        }
-    }
-
-    if (suppress)
-    {
-        g.gate.captured = true;
-    }
+    return nullptr;
 }
 
 auto radio_music_component(Unreal::UObject* radio) -> Unreal::UObject*
@@ -227,243 +158,423 @@ auto radio_music_component(Unreal::UObject* radio) -> Unreal::UObject*
         return g.radio_music;
     }
 
-    auto* prop = radio->GetPropertyByNameInChain(STR("music"));
-    if (!prop)
+    auto* prop = radio->GetPropertyByNameInChain(L"music");
+    if (!prop || prop->GetElementSize() != sizeof(void*))
     {
         return nullptr;
     }
 
     auto* object_prop = static_cast<Unreal::FObjectProperty*>(prop);
-    auto* value = object_prop->ContainerPtrToValuePtr<void>(radio);
-    if (!value)
+    auto* slot = object_prop->ContainerPtrToValuePtr<void>(radio);
+    if (!slot)
     {
         return nullptr;
     }
 
-    g.radio_music = object_prop->GetObjectPropertyValue(value);
+    g.radio_music = object_prop->GetObjectPropertyValue(slot);
     return g.radio_music;
 }
 
-auto set_music_volume(Unreal::UObject* music, float volume) -> void
+auto gate_struct(Unreal::UObject* radio) -> void*
+{
+    return radio->GetValuePtrByPropertyNameInChain<void>(L"currentAnalyzerParameters");
+}
+
+/// Read or write the five gate floats and two gate booleans.
+/// `write` false captures into `snapshot`; `write` true applies `floats`/`bools`.
+auto access_gates(Unreal::UObject* radio, bool write, GateSnapshot& snapshot) -> bool
+{
+    auto* struct_ptr = gate_struct(radio);
+    auto* struct_prop = radio->GetPropertyByNameInChain(L"currentAnalyzerParameters");
+    if (!struct_ptr || !struct_prop || struct_prop->GetElementSize() == 0)
+    {
+        return false;
+    }
+
+    auto* script_struct = static_cast<Unreal::FStructProperty*>(struct_prop)->GetStruct();
+    if (!script_struct)
+    {
+        return false;
+    }
+
+    for (size_t index = 0; index < std::size(kGateFloatProps); ++index)
+    {
+        auto* prop = script_struct->GetPropertyByNameInChain(kGateFloatProps[index]);
+        if (!prop || prop->GetElementSize() != sizeof(float))
+        {
+            return false;
+        }
+        auto* slot = prop->ContainerPtrToValuePtr<float>(struct_ptr);
+        if (!slot)
+        {
+            return false;
+        }
+        if (write)
+        {
+            *slot = snapshot.floats[index];
+        }
+        else
+        {
+            snapshot.floats[index] = *slot;
+        }
+    }
+
+    for (size_t index = 0; index < std::size(kGateBoolProps); ++index)
+    {
+        auto* prop = script_struct->GetPropertyByNameInChain(kGateBoolProps[index]);
+        if (!prop || prop->GetElementSize() != sizeof(uint8_t))
+        {
+            return false;
+        }
+        auto* slot = prop->ContainerPtrToValuePtr<uint8_t>(struct_ptr);
+        if (!slot)
+        {
+            return false;
+        }
+        if (write)
+        {
+            *slot = snapshot.bools[index];
+        }
+        else
+        {
+            snapshot.bools[index] = *slot;
+        }
+    }
+
+    return true;
+}
+
+auto set_music_volume(Unreal::UObject* music, float volume, bool notify) -> void
 {
     if (!music)
     {
         return;
     }
 
-    if (auto* function = music->GetFunctionByNameInChain(STR("SetVolumeMultiplier")))
+    if (auto* slot = music->GetValuePtrByPropertyNameInChain<float>(L"VolumeMultiplier"))
+    {
+        *slot = volume;
+    }
+
+    if (!notify)
+    {
+        return;
+    }
+
+    if (auto* function = music->GetFunctionByNameInChain(L"SetVolumeMultiplier"))
     {
         struct
         {
             float volume_multiplier;
         } params{volume};
         music->ProcessEvent(function, &params);
-        return;
-    }
-
-    if (auto* value = music->GetValuePtrByPropertyNameInChain<float>(STR("VolumeMultiplier")))
-    {
-        *value = volume;
     }
 }
 
-auto restore_radio() -> void
+// -------------------------------------------------------------- mode control
+
+auto reset_beat_state() -> void
 {
-    if (!g.radio || !g.mode_applied)
-    {
-        return;
-    }
-    set_radio_gates(g.radio, false);
-    set_music_volume(g.radio_music, g.gate.volume_multiplier);
-    log(STR("[RunwayMusic] in-game music restored\n"));
+    g.value = kMinValue;
+    g.last_tick_ns = 0;
+    g.beat_baseline = false;
 }
 
-auto apply_mode(bool system_audio, bool announce = true) -> void
+auto resolve_radio() -> bool
 {
+    if (g.radio)
+    {
+        return true;
+    }
+    g.radio = Unreal::UObjectGlobals::FindFirstOf(L"radio_C");
+    g.radio_music = nullptr;
     if (!g.radio)
     {
-        g.radio = Unreal::UObjectGlobals::FindFirstOf(STR("radio_C"));
-        g.radio_music = nullptr;
-        if (!g.radio)
-        {
-            return;
-        }
-        log(STR("[RunwayMusic] radio_C resolved\n"));
+        return false;
     }
-
-    auto* music = radio_music_component(g.radio);
-    if (music && !g.gate.volume_captured)
-    {
-        if (auto* value = music->GetValuePtrByPropertyNameInChain<float>(STR("VolumeMultiplier")))
-        {
-            g.gate.volume_multiplier = *value;
-            g.gate.volume_captured = true;
-        }
-    }
-
-    if (system_audio)
-    {
-        set_radio_gates(g.radio, true);
-        set_music_volume(music, 0.0f);
-        if (announce)
-        {
-            log(STR("[RunwayMusic] mode: system audio (in-game music muted)\n"));
-        }
-    }
-    else
-    {
-        set_radio_gates(g.radio, false);
-        set_music_volume(music, g.gate.volume_multiplier);
-        if (announce)
-        {
-            log(STR("[RunwayMusic] mode: in-game music\n"));
-        }
-    }
-    g.mode_applied = true;
+    log(STR("[RunwayMusic] radio_C resolved\n"));
+    return true;
 }
 
-auto on_actor_tick(Unreal::AActor* actor, float delta_seconds) -> void
+/// Capture the values the mod is about to change, so vanilla can be restored to
+/// exactly what the current song had. Always called on an ownership transition,
+/// never once per session, so a song change while vanilla is active cannot make
+/// the snapshot stale.
+auto capture_gate_snapshot() -> void
 {
-    if (!actor)
+    if (g.gate.captured || !resolve_radio())
     {
         return;
     }
 
-    auto* reactor_class = resolve_reactor_class(actor);
-    if (!reactor_class || actor->GetClassPrivate() != reactor_class)
+    GateSnapshot snapshot{};
+    if (!access_gates(g.radio, false, snapshot))
+    {
+        log(STR("[RunwayMusic] analyzer gate schema mismatch; suppression disabled\n"));
+        return;
+    }
+
+    if (auto* music = radio_music_component(g.radio))
+    {
+        if (auto* volume = music->GetValuePtrByPropertyNameInChain<float>(L"VolumeMultiplier"))
+        {
+            snapshot.volume_multiplier = *volume;
+        }
+    }
+    snapshot.captured = true;
+    g.gate = snapshot;
+}
+
+auto apply_suppression() -> void
+{
+    if (!resolve_radio())
     {
         return;
     }
 
-    // A new reactor actor means a new level: drop every cached pointer before
-    // touching it again.
-    if (g.reactor_instance != actor)
+    GateSnapshot suppressed = g.gate;
+    for (float& threshold : suppressed.floats)
     {
-        g.reactor_instance = actor;
+        threshold = kSuppressedThreshold;
+    }
+    for (uint8_t& enabled : suppressed.bools)
+    {
+        enabled = 0;
+    }
+
+    if (!access_gates(g.radio, true, suppressed))
+    {
+        return;
+    }
+
+    set_music_volume(radio_music_component(g.radio), 0.0f, true);
+}
+
+auto restore_vanilla(bool notify) -> void
+{
+    if (!g.gate.captured)
+    {
+        return;
+    }
+
+    if (g.radio)
+    {
+        access_gates(g.radio, true, g.gate);
+        set_music_volume(g.radio_music, g.gate.volume_multiplier, notify);
+    }
+    g.gate = {};
+    log(STR("[RunwayMusic] mode: in-game music (vanilla state restored)\n"));
+}
+
+auto zero_display_arrays(Unreal::UObject* reactor) -> void
+{
+    for (const wchar_t* name : {L"targetFrequencyDisplay", L"currentFrequencyDisplay"})
+    {
+        if (auto* display = reactor->GetValuePtrByPropertyNameInChain<Unreal::TArray<float>>(name))
+        {
+            const auto count = display->Num();
+            auto* data = display->GetData();
+            if (count > 0 && data)
+            {
+                for (int index = 0; index < count; ++index)
+                {
+                    data[index] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------- game thread
+
+auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*) -> void
+{
+    auto* reactor = context.Context;
+    if (!reactor || g.shutdown.load(std::memory_order_acquire))
+    {
+        return;
+    }
+
+    if (g.reactor_instance != reactor)
+    {
+        g.reactor_instance = reactor;
+        // A new instance can mean a new level: drop every cached pointer and
+        // the snapshot, which belongs to the previous soundscape.
         g.radio = nullptr;
         g.radio_music = nullptr;
         g.gate = {};
-        g.mode_applied = false;
-        g.reapply_counter = 0;
+        reset_beat_state();
         log(STR("[RunwayMusic] reactor instance changed; caches reset\n"));
     }
 
-    if (const uint32_t toggles = g_pending_toggles.exchange(0, std::memory_order_acq_rel); toggles > 0)
+    if (const uint32_t toggles = g.pending_toggles.exchange(0, std::memory_order_acq_rel); toggles > 0)
     {
-        const bool next = !g_system_mode.load(std::memory_order_relaxed);
-        g_system_mode.store(next, std::memory_order_relaxed);
-        g.mode_applied = false;
-        apply_mode(next);
-    }
-    else if (!g.mode_applied)
-    {
-        apply_mode(g_system_mode.load(std::memory_order_relaxed));
-    }
-
-    if (g_system_mode.load(std::memory_order_relaxed))
-    {
-        // A new song re-reads `currentAnalyzerParameters` from the DataTable and
-        // FadeIn resets the component volume, so re-assert the mute/gates a few
-        // times per second while system audio owns the lights.
-        if (++g.reapply_counter >= 20)
+        if (toggles & 1)
         {
-            g.reapply_counter = 0;
-            apply_mode(true, false);
-        }
-
-        // radio_C keeps writing its ConstantQ bands into the controller every
-        // tick even while muted, and the game's tick turns them into the track
-        // visualizer's amplitude* material parameters. Zero the target right
-        // before the consumer runs so the bars settle instead of dancing to the
-        // (silent) in-game soundtrack.
-        auto zero_display = [actor](const wchar_t* property_name) {
-            if (auto* display = actor->GetValuePtrByPropertyNameInChain<Unreal::TArray<float>>(property_name))
+            const bool next = !g.requested_system_audio.load(std::memory_order_relaxed);
+            g.requested_system_audio.store(next, std::memory_order_relaxed);
+            if (next)
             {
-                const auto count = display->Num();
-                for (int index = 0; index < count; ++index)
-                {
-                    display->GetData()[index] = 0.0f;
-                }
+                log(STR("[RunwayMusic] mode: system audio\n"));
             }
-        };
-        zero_display(STR("targetFrequencyDisplay"));
-        zero_display(STR("currentFrequencyDisplay"));
+            else
+            {
+                log(STR("[RunwayMusic] mode: in-game music\n"));
+            }
+        }
+        // Any pending toggle invalidates the envelope: a stale impulse must not
+        // survive a mode change.
+        reset_beat_state();
     }
-    else
+
+    const bool want_system = g.requested_system_audio.load(std::memory_order_relaxed);
+    const bool audio_ok = g.audio_ok.load(std::memory_order_relaxed);
+    const bool system_active = want_system && audio_ok;
+
+    if (!system_active)
     {
-        return; // In-game music owns the lights; do not touch beatValue.
+        restore_vanilla(true);
+        return;
     }
+
+    // Entering or continuing ownership: snapshot once per transition, then keep
+    // the mute/gates asserted every tick (cheap float writes) so a song change's
+    // FadeIn or a re-read analyzer row cannot leak in-game beats.
+    capture_gate_snapshot();
+    apply_suppression();
 
     RunwayFrame frame{};
     const int32_t polled = runway_music_poll(&frame);
+    if (polled < 0)
+    {
+        log(STR("[RunwayMusic] capture stopped; restoring vanilla state\n"));
+        log_string(L"[RunwayMusic] capture error: " + audio_error_string() + L"\n");
+        g.audio_ok.store(false, std::memory_order_release);
+        restore_vanilla(true);
+        return;
+    }
 
     using clock = std::chrono::steady_clock;
-    const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count();
-    const int64_t previous_ns = g.last_tick_ns.exchange(now_ns, std::memory_order_relaxed);
-    float delta = previous_ns > 0 ? static_cast<float>(static_cast<double>(now_ns - previous_ns) / 1.0e9) : delta_seconds;
+    const int64_t now_ns =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now().time_since_epoch()).count();
+    float delta = g.last_tick_ns > 0
+                      ? static_cast<float>(static_cast<double>(now_ns - g.last_tick_ns) / 1.0e9)
+                      : 0.016f;
     if (!(delta > 0.0f) || delta > 0.25f)
     {
-        delta = delta_seconds > 0.0f ? delta_seconds : 0.016f;
+        delta = 0.016f;
     }
+    g.last_tick_ns = now_ns;
 
-    float value = g.value.load(std::memory_order_relaxed);
-    bool fire_beat = false;
-
-    if (polled == 1)
+    if (!g.beat_baseline)
     {
-        if (frame.beat != 0)
-        {
-            const uint32_t previous_seq = g.last_beat_seq.load(std::memory_order_relaxed);
-            if (previous_seq != frame.seq)
-            {
-                g.last_beat_seq.store(frame.seq, std::memory_order_relaxed);
-                value = kMaxValue;
-                fire_beat = true;
-                g.beats.fetch_add(1, std::memory_order_relaxed);
-            }
-        }
-
-        const float level = std::clamp(std::max(frame.rms, frame.peak * 0.5f), 0.0f, 1.0f);
-        const float loudness_floor = kMinValue + (kMaxValue - kMinValue) * level;
-        value = std::max(value, loudness_floor);
+        // Discard whatever the analyser saw before this ownership period.
+        g.last_beat_count = frame.beat_count;
+        g.beat_baseline = true;
     }
 
-    value = kMinValue + (value - kMinValue) * std::exp(-delta / kDecayTau);
-    value = std::clamp(value, kMinValue, kMaxValue);
-    g.value.store(value, std::memory_order_relaxed);
+    bool fire_beat = false;
+    if (polled == 1 && frame.beat_count != g.last_beat_count)
+    {
+        g.last_beat_count = frame.beat_count;
+        fire_beat = true;
+        ++g.beats_fired;
+    }
 
-    if (auto* beat_value = actor->GetValuePtrByPropertyNameInChain<float>(STR("beatValue")))
+    // Decay first, then inject the impulse, so the written peak is exactly 10.
+    float value = kMinValue + (g.value - kMinValue) * std::exp(-delta / kDecayTau);
+    if (fire_beat)
+    {
+        value = kMaxValue;
+    }
+    else if (polled == 1)
+    {
+        const float level = std::clamp(std::max(frame.rms, frame.peak * 0.5f), 0.0f, 1.0f);
+        value = std::max(value, kMinValue + (kMaxValue - kMinValue) * level);
+    }
+    value = std::clamp(value, kMinValue, kMaxValue);
+    g.value = value;
+
+    if (auto* beat_value = reactor->GetValuePtrByPropertyNameInChain<float>(L"beatValue"))
     {
         *beat_value = value;
-        g.writes.fetch_add(1, std::memory_order_relaxed);
+        ++g.writes;
     }
-    else if (!g.announced.exchange(true))
+    else if (!g.schema_logged)
     {
-        log(STR("[RunwayMusic] effectsController_C.beatValue was not found; schema mismatch\n"));
+        g.schema_logged = true;
+        log(STR("[RunwayMusic] effectsController_C.beatValue not found; schema mismatch\n"));
     }
+
+    // radio_C feeds the track visualizer from its ConstantQ analyser even while
+    // muted; zero the bands right before the game's tick consumes them.
+    zero_display_arrays(reactor);
 
     if (fire_beat)
     {
-        if (auto* soft = actor->GetFunctionByNameInChain(STR("onSoftBeat")))
+        if (auto* soft = reactor->GetFunctionByNameInChain(L"onSoftBeat"))
         {
-            actor->ProcessEvent(soft, nullptr);
+            reactor->ProcessEvent(soft, nullptr);
         }
-        if (auto* hard = actor->GetFunctionByNameInChain(STR("onHardBeat")))
+        if (auto* hard = reactor->GetFunctionByNameInChain(L"onHardBeat"))
         {
-            actor->ProcessEvent(hard, nullptr);
+            reactor->ProcessEvent(hard, nullptr);
         }
     }
 
-    if (g.ticks.fetch_add(1, std::memory_order_relaxed) % kStatusLogTicks == 0)
+    if (++g.status_ticks % kStatusLogTicks == 0)
     {
         Output::send(STR("[RunwayMusic] ticks={} writes={} beats={} value={}\n"),
-                     g.ticks.load(std::memory_order_relaxed),
-                     g.writes.load(std::memory_order_relaxed),
-                     g.beats.load(std::memory_order_relaxed),
+                     g.status_ticks,
+                     g.writes,
+                     g.beats_fired,
                      value);
     }
 }
-} // namespace
+
+auto ensure_tick_hook() -> bool
+{
+    if (g.tick_hook >= 0)
+    {
+        return true;
+    }
+
+    auto* cls = find_reactor_class();
+    if (!cls)
+    {
+        return false;
+    }
+
+    auto* function = cls->GetFunctionByNameInChain(L"ReceiveTick");
+    if (!function)
+    {
+        return false;
+    }
+
+    const int32_t id = function->RegisterPreHook(&on_reactor_tick, nullptr);
+    if (id < 0)
+    {
+        log(STR("[RunwayMusic] failed to hook effectsController_C:ReceiveTick\n"));
+        return false;
+    }
+
+    g.tick_function = function;
+    g.tick_hook = id;
+    log(STR("[RunwayMusic] hooked effectsController_C:ReceiveTick\n"));
+    return true;
+}
+
+auto release_tick_hook() -> void
+{
+    if (g.tick_function && g.tick_hook >= 0)
+    {
+        g.tick_function->UnregisterHook(g.tick_hook);
+        g.tick_hook = -1;
+        g.tick_function = nullptr;
+    }
+}
+
+// ---------------------------------------------------------------- lifecycle
 
 class RunwayMusicMod final : public RC::CppUserModBase
 {
@@ -478,53 +589,126 @@ public:
 
     ~RunwayMusicMod() override
     {
-        restore_radio();
+        shutdown();
+    }
+
+    auto shutdown() -> void
+    {
+        if (m_shutdown_done)
+        {
+            return;
+        }
+        m_shutdown_done = true;
+
+        g.shutdown.store(true, std::memory_order_release);
+        release_tick_hook();
+        // Uninstall can run off the game thread. Property writes are plain
+        // memory stores, so restore the volume/gates here without invoking
+        // ProcessEvent; the next game start reloads the real values anyway.
+        restore_vanilla(false);
         runway_music_stop();
+        Output::send(STR("[RunwayMusic] unloaded\n"));
     }
 
     auto on_program_start() -> void override
     {
         const int32_t result = runway_music_start();
-        Output::send(STR("[RunwayMusic] v{} audio engine start rc={} abi={}\n"), ModVersion, result, runway_music_abi_version());
+        g.audio_ok.store(result == 0, std::memory_order_release);
+        if (result != 0)
+        {
+            log(STR("[RunwayMusic] audio capture failed to start; staying on in-game music\n"));
+            log_string(L"[RunwayMusic] capture error: " + audio_error_string() + L"\n");
+        }
+        Output::send(STR("[RunwayMusic] v{} started (capture rc={})\n"), ModVersion, result);
     }
 
     auto on_unreal_init() -> void override
     {
-        Unreal::Hook::RegisterAActorTickPreCallback(&on_actor_tick);
-        Output::send(STR("[RunwayMusic] hooks ready; press F9 to switch system/in-game audio\n"));
+        // May run before the level's Blueprint class exists; on_update retries.
+        ensure_tick_hook();
     }
 
     auto on_update() -> void override
     {
-        // Edge-detected hotkey. on_update runs on the UE4SS update thread every
-        // frame, so only an atomic crosses over to the game thread.
+        // Edge-detected hotkey. Only atomics cross to the game thread.
         const bool down = (::GetAsyncKeyState(kToggleVirtualKey) & 0x8000) != 0;
         if (down && !m_toggle_was_down)
         {
-            g_pending_toggles.fetch_add(1, std::memory_order_relaxed);
+            g.pending_toggles.fetch_add(1, std::memory_order_relaxed);
         }
         m_toggle_was_down = down;
+
+        if (g.shutdown.load(std::memory_order_acquire))
+        {
+            return;
+        }
+
+        if (!ensure_tick_hook())
+        {
+            return;
+        }
+
+        // Retry capture a few seconds after a failure so the mod heals without a
+        // restart, but never leave the game muted while capture is down.
+        if (!g.audio_ok.load(std::memory_order_relaxed))
+        {
+            using clock = std::chrono::steady_clock;
+            const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    clock::now().time_since_epoch())
+                                    .count();
+            if (now >= m_next_audio_retry_ms)
+            {
+                m_next_audio_retry_ms = now + kAudioRetryMs;
+                const int32_t result = runway_music_start();
+                g.audio_ok.store(result == 0, std::memory_order_release);
+                if (result != 0)
+                {
+                    log_string(L"[RunwayMusic] capture retry failed: " + audio_error_string() +
+                               L"\n");
+                }
+                else
+                {
+                    log(STR("[RunwayMusic] capture recovered\n"));
+                }
+            }
+        }
     }
 
 private:
     bool m_toggle_was_down = false;
+    bool m_shutdown_done = false;
+    int64_t m_next_audio_retry_ms = 0;
 };
+
+} // namespace
 
 extern "C" auto rm_bridge_start() -> void*
 {
-    return new RunwayMusicMod();
+    try
+    {
+        return new RunwayMusicMod();
+    }
+    catch (...)
+    {
+        RC::Output::send(STR("[RunwayMusic] failed to construct the mod object\n"));
+        return nullptr;
+    }
 }
 
 extern "C" auto rm_bridge_uninstall(void* mod) -> void
 {
-    delete static_cast<RunwayMusicMod*>(mod);
+    if (!mod)
+    {
+        return;
+    }
+    try
+    {
+        auto* instance = static_cast<RunwayMusicMod*>(mod);
+        instance->shutdown();
+        delete instance;
+    }
+    catch (...)
+    {
+        RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
+    }
 }
-
-
-
-
-
-
-
-
-

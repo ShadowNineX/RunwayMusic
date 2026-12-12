@@ -20,11 +20,11 @@ runs inside the mod DLL and the bridge reads its latest frame directly.
 │        └─ lock-free latest frame (beat, strength, rms,   │
 │            peak, 8 bands)                                │
 │                     │                                    │
-│  C++ bridge: FindFirstOf("effectsController_C")          │
+│  C++ bridge: ReceiveTick pre-hook on effectsController_C   │
 │        ├─ write beatValue (decays each game tick)        │
 │        └─ invoke onSoftBeat() / onHardBeat()             │
 └───────────────────────────┬──────────────────────────────┘
-                            │ runs inside the actor tick
+                            │ game thread, inside ReceiveTick
                             ▼
               effectsController_C  (game tick)
                 decor materials 'beat' scalar, dome flash,
@@ -80,7 +80,7 @@ place, preserving existing lines and line endings.
 ## Checking that it works
 
 * `UE4SS.log` in `Runway\Binaries\Win64\` shows
-  `[RunwayMusic] audio engine start rc=0`, then `actor tick hook registered`,
+  `[RunwayMusic] v0.2.1 started (capture rc=0)`, then `hooked effectsController_C:ReceiveTick`,
   then `reactor resolved (effectsController_C)` once the level is up. A schema
   problem instead logs `effectsController_C.beatValue was not found`.
 * `Mods\mods.txt` contains `RunwayMusic : 1`, and `Mods\RunwayMusic\` contains
@@ -179,9 +179,30 @@ bridge by `build.rs`), so the tag, the crate version and `[RunwayMusic] v…` in
 refused; use `-NoPush` to stop before touching the remote, or `-SkipVerify` only
 when CI will run immediately afterwards.
 
+## Known limitations
+
+These are deliberate trade-offs after an external code review; none blocks normal play:
+
+- **UE4SS lifetime.** The hook is a UE4SS `UFunction` pre-hook and is unregistered on
+  uninstall, but UE4SS owns the DLL lifecycle. Uninstalling or hot-reloading while the
+  game is running remains a UE4SS-level operation.
+- **Rebuilt game schemas.** The bridge validates property sizes before writing and
+  logs `schema mismatch` instead of guessing, but the cooked field names
+  (`beatValue`, the five gate floats, `usesLoudness`/`usesOnset`) are specific to this
+  build. A game patch that renames or retypes them stops the visual reaction until the
+  bridge is updated.
+- **Capture loss and mute.** The mod only silences in-game music after capture is
+  confirmed running, restores vanilla on any capture error, and retries every ~2 s.
+  If a capture dies silently (device removed) the game may keep the last asserted mute
+  for one tick until the poll reports the failure.
+- **Soundtrack events already queued.** `radio_C` schedules beat callbacks from precomputed
+  onsets; suppression blocks new ones, but an event queued microseconds before the switch
+  can still fire once.
+
 ## Where the game logic lives
 
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
 

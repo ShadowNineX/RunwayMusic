@@ -447,8 +447,14 @@ Practical caveats:
 The shipped artifact is a single UE4SS C++ mod DLL: the Rust audio engine
 (WASAPI loopback → FFT → onset/bands) and the C++ bridge from §4.1 are linked into
 the same `runway_music.dll`. There is no IPC, no frame file and no Lua component;
-the bridge runs on the actor tick and writes `effectsController_C.beatValue` /
+the bridge pre-hooks `ReceiveTick` on the class and writes `effectsController_C.beatValue` /
 invokes `onSoftBeat()` / `onHardBeat()` directly.
+
+Each published frame carries both a per-hop `beat` flag and a monotonic
+`beat_count`, so an onset is not lost when the 60 Hz game tick polls a 93.75 Hz
+analyser. The shared struct is ABI version 2 (56 bytes); the bridge validates
+property sizes before writing and logs `schema mismatch` instead of writing on
+a mismatched build.
 
 ### Build
 
@@ -499,7 +505,7 @@ The toggle is polled in `on_update` with a locally declared `GetAsyncKeyState`
 (the bridge deliberately avoids `<Windows.h>`, which would define `TCHAR` as
 `char` without `UNICODE` and break UE4SS string types). The key press only
 increments an atomic; `apply_mode` and every UObject access run on the game
-thread inside the actor-tick hook.
+thread inside the `ReceiveTick` pre-hook.
 
 The gate property names are the cooked `musicParameters` field names, which carry
 their blueprint mangling:
@@ -513,3 +519,6 @@ onsetLoudnessThreshold_27_52B112BE48D09461CE1D5B91C6E1D9A6
 softbeatOnsetStrengthThreshold_30_A4BE954D4C7D5C34FCB565A8E4B09B62
 softbeatLoudnessThreshold_32_63BBE8B149748E1357C4A5B88B9B27AC
 ```
+
+
+

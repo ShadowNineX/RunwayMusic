@@ -9,18 +9,18 @@
 //! synchronously: it blocks until the worker reports that capture setup
 //! succeeded, but not until the first audio packet arrives.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use crate::analysis::{Analyzer, AnalyzerConfig};
-use crate::capture::LoopbackCapture;
+use crate::capture::{ComApartment, LoopbackCapture};
 use crate::frame::BeatFrame;
 
 /// Version of the C ABI. Bump when the exported data or functions change.
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 
 /// `runway_music_start` failed to initialise the capture device.
 const ERR_START: i32 = -1;
@@ -31,9 +31,9 @@ const ERR_NOT_RUNNING: i32 = -10;
 /// `runway_music_poll` was called with a null output pointer.
 const ERR_NULL: i32 = -11;
 
-/// Size of one published frame in 32-bit words: seq, beat, strength, rms,
-/// peak, and eight band energies.
-const WORDS: usize = 13;
+/// Size of one published frame in 32-bit words: seq, beat, beat count, strength,
+/// rms, peak, and eight band energies.
+const WORDS: usize = 14;
 
 /// Frame layout handed to the game. Must stay `#[repr(C)]` and in sync with
 /// the bridge's header.
@@ -44,6 +44,9 @@ pub struct RunwayFrame {
     pub seq: u32,
     /// 1 when the onset detector fired on this hop, 0 otherwise.
     pub beat: u32,
+    /// Monotonic count of detected beats. Unlike `beat`, this never loses an
+    /// event when the consumer polls less often than the analyser publishes.
+    pub beat_count: u32,
     /// Beat strength relative to the adaptive threshold (1.0 = borderline).
     pub beat_strength: f32,
     /// Broadband RMS level, 0..1.
@@ -59,6 +62,7 @@ impl RunwayFrame {
         Self {
             seq: frame.seq,
             beat: u32::from(frame.beat),
+            beat_count: 0,
             beat_strength: frame.beat_strength,
             rms: frame.rms,
             peak: frame.peak,
@@ -81,6 +85,9 @@ static SLOT: FrameSlot = FrameSlot {
 
 /// Seqlock value of the last frame handed to a caller.
 static CONSUMED: AtomicU32 = AtomicU32::new(0);
+/// Monotonic beat counter, carried in the published frame so no onset is lost
+/// when the consumer polls slower than the analyser publishes.
+static BEAT_COUNT: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static SAMPLE_RATE: AtomicU32 = AtomicU32::new(0);
 static CHANNELS: AtomicU32 = AtomicU32::new(0);
@@ -104,30 +111,41 @@ fn set_last_error(message: Option<String>) {
 
 /// Copy a completed analysis frame into the lock-free slot.
 fn publish(frame: &BeatFrame) {
+    if frame.beat {
+        BEAT_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+
     let frame = RunwayFrame::from_beat(frame);
+    let beat_count = BEAT_COUNT.load(Ordering::Relaxed);
     let mut words = [0u32; WORDS];
     words[0] = frame.seq;
     words[1] = frame.beat;
-    words[2] = frame.beat_strength.to_bits();
-    words[3] = frame.rms.to_bits();
-    words[4] = frame.peak.to_bits();
+    words[2] = beat_count;
+    words[3] = frame.beat_strength.to_bits();
+    words[4] = frame.rms.to_bits();
+    words[5] = frame.peak.to_bits();
     for (i, band) in frame.bands.iter().enumerate() {
-        words[5 + i] = band.to_bits();
+        words[6 + i] = band.to_bits();
     }
 
+    // Odd value means "being written". The release fence keeps the payload
+    // stores from becoming visible before the odd marker.
     let even = SLOT.seq.load(Ordering::Relaxed) & !1;
-    SLOT.seq.store(even.wrapping_add(1), Ordering::Release); // odd: writing
+    SLOT.seq.store(even.wrapping_add(1), Ordering::Relaxed);
+    fence(Ordering::Release);
     for (slot, value) in SLOT.words.iter().zip(words) {
         slot.store(value, Ordering::Relaxed);
     }
-    SLOT.seq.store(even.wrapping_add(2), Ordering::Release); // even: stable
+    // Publish: payload writes must be visible before the even marker.
+    fence(Ordering::Release);
+    SLOT.seq.store(even.wrapping_add(2), Ordering::Relaxed);
 }
 
 /// Read a consistent frame plus its slot sequence. Returns `None` if there is
 /// no frame yet or the worker wins both read attempts.
 fn snapshot() -> Option<(u32, RunwayFrame)> {
     for attempt in 0..2 {
-        let before = SLOT.seq.load(Ordering::Acquire);
+        let before = SLOT.seq.load(Ordering::Relaxed);
         if before == 0 || before & 1 != 0 {
             if attempt == 1 {
                 return None;
@@ -140,7 +158,10 @@ fn snapshot() -> Option<(u32, RunwayFrame)> {
             *dst = src.load(Ordering::Relaxed);
         }
 
-        let after = SLOT.seq.load(Ordering::Acquire);
+        // Acquire fence so the payload reads above cannot be reordered after
+        // the validation load below.
+        fence(Ordering::Acquire);
+        let after = SLOT.seq.load(Ordering::Relaxed);
         if before != after {
             if attempt == 1 {
                 return None;
@@ -149,7 +170,7 @@ fn snapshot() -> Option<(u32, RunwayFrame)> {
         }
 
         let mut bands = [0.0f32; 8];
-        for (band, word) in bands.iter_mut().zip(&words[5..]) {
+        for (band, word) in bands.iter_mut().zip(&words[6..]) {
             *band = f32::from_bits(*word);
         }
 
@@ -158,9 +179,10 @@ fn snapshot() -> Option<(u32, RunwayFrame)> {
             RunwayFrame {
                 seq: words[0],
                 beat: words[1],
-                beat_strength: f32::from_bits(words[2]),
-                rms: f32::from_bits(words[3]),
-                peak: f32::from_bits(words[4]),
+                beat_count: words[2],
+                beat_strength: f32::from_bits(words[3]),
+                rms: f32::from_bits(words[4]),
+                peak: f32::from_bits(words[5]),
                 bands,
             },
         ));
@@ -171,6 +193,7 @@ fn snapshot() -> Option<(u32, RunwayFrame)> {
 fn reset_slot() {
     SLOT.seq.store(0, Ordering::Release);
     CONSUMED.store(0, Ordering::Release);
+    BEAT_COUNT.store(0, Ordering::Release);
 }
 
 /// Start the loopback engine. Idempotent: returns 0 if it is already running.
@@ -266,9 +289,9 @@ pub unsafe extern "C" fn runway_music_poll(out: *mut RunwayFrame) -> i32 {
         return 0;
     };
 
-    // Single-winner claim, so two concurrent pollers do not both report the
-    // same frame as fresh.
-    if CONSUMED.swap(sequence, Ordering::AcqRel) == sequence {
+    // Single-winner claim. `fetch_max` keeps the watermark monotonic, so an
+    // older concurrent poller can never rewind it and cause a duplicate beat.
+    if CONSUMED.fetch_max(sequence, Ordering::AcqRel) >= sequence {
         return 0;
     }
 
@@ -319,10 +342,20 @@ pub fn stream_info() -> (u32, u16) {
 }
 
 fn worker_main(init_tx: Sender<Result<(), String>>) {
+    // Declared first so it outlives (and is dropped after) the capture stream.
+    let com = match ComApartment::mta() {
+        Ok(com) => com,
+        Err(err) => {
+            let _ = init_tx.send(Err(err.to_string()));
+            return;
+        }
+    };
+
     let mut capture = match LoopbackCapture::new() {
         Ok(capture) => capture,
         Err(err) => {
             let _ = init_tx.send(Err(err.to_string()));
+            drop(com);
             return;
         }
     };
@@ -370,7 +403,7 @@ mod tests {
         // test to keep the test harness from running them in parallel.
         reset_slot();
 
-        assert_eq!(std::mem::size_of::<RunwayFrame>(), 4 * 13);
+        assert_eq!(std::mem::size_of::<RunwayFrame>(), 4 * 14);
         assert_eq!(std::mem::align_of::<RunwayFrame>(), 4);
 
         let beat = BeatFrame {
