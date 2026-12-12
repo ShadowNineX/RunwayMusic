@@ -113,6 +113,8 @@ struct Globals
     uint32_t writes = 0;
     bool schema_logged = false;
     bool announced_system = false;
+    RunwayFrame last_frame{};
+    bool have_frame = false;
 };
 
 Globals g{};
@@ -372,22 +374,34 @@ auto restore_vanilla(bool notify) -> void
     log(STR("[RunwayMusic] mode: in-game music (vanilla state restored)\n"));
 }
 
-auto zero_display_arrays(Unreal::UObject* reactor) -> void
+/// Feed the system-audio bands into the controller's display array. The game's
+/// own tick smooths `targetFrequencyDisplay` into `currentFrequencyDisplay` and
+/// from there into the `amplitudeN` material parameters of the track visualizer.
+auto write_display_bands(Unreal::UObject* reactor) -> void
 {
-    for (const wchar_t* name : {L"targetFrequencyDisplay", L"currentFrequencyDisplay"})
+    if (!reactor || !g.have_frame)
     {
-        if (auto* display = reactor->GetValuePtrByPropertyNameInChain<Unreal::TArray<float>>(name))
-        {
-            const auto count = display->Num();
-            auto* data = display->GetData();
-            if (count > 0 && data)
-            {
-                for (int index = 0; index < count; ++index)
-                {
-                    data[index] = 0.0f;
-                }
-            }
-        }
+        return;
+    }
+
+    auto* display =
+        reactor->GetValuePtrByPropertyNameInChain<Unreal::TArray<float>>(L"targetFrequencyDisplay");
+    if (!display)
+    {
+        return;
+    }
+
+    const auto count = display->Num();
+    auto* data = display->GetData();
+    if (count <= 0 || !data)
+    {
+        return;
+    }
+
+    for (int index = 0; index < count; ++index)
+    {
+        const float band = g.last_frame.bands[std::min<int>(index, 7)];
+        data[index] = std::clamp(band, 0.0f, 1.0f);
     }
 }
 
@@ -417,7 +431,7 @@ auto on_radio_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*) 
     apply_suppression();
     if (g.reactor_instance)
     {
-        zero_display_arrays(g.reactor_instance);
+        write_display_bands(g.reactor_instance);
     }
 }
 
@@ -516,6 +530,12 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
     }
     g.last_tick_ns = now_ns;
 
+    if (polled == 1)
+    {
+        g.last_frame = frame;
+        g.have_frame = true;
+    }
+
     if (!g.beat_baseline)
     {
         // Discard whatever the analyser saw before this ownership period.
@@ -556,9 +576,9 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
         log(STR("[RunwayMusic] effectsController_C.beatValue not found; schema mismatch\n"));
     }
 
-    // radio_C feeds the track visualizer from its ConstantQ analyser even while
-    // muted; zero the bands right before the game's tick consumes them.
-    zero_display_arrays(reactor);
+    // Drive the track visualizer from the system mix instead of the muted
+    // soundtrack; the radio post-hook re-applies this after the game's own write.
+    write_display_bands(reactor);
 
     if (fire_beat)
     {
@@ -866,6 +886,7 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
         RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
     }
 }
+
 
 
 
