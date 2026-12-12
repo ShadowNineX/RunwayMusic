@@ -33,7 +33,7 @@ Requirements: Neodash with **UE4SS v3.0.1** installed, Windows 10 2004 or newer.
 `UE4SS.log` (next to the game exe) should show:
 
 ```
-[RunwayMusic] v0.3.6 started (capture rc=0, source=2)
+[RunwayMusic] v0.3.9 started (capture rc=0, source=2)
 [RunwayMusic] hooked effectsController_C:ReceiveTick
 [RunwayMusic] mode: system audio (in-game music muted)
 ```
@@ -174,3 +174,4 @@ SHA-256), and publishes the GitHub Release.
 Reverse-engineering notes — assets, `radio_C` beat pipeline, `effectsController_C`
 state, material parameters, hook surface and the measured NRT settings — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+

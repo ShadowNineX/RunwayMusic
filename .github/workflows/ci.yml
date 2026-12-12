@@ -57,6 +57,9 @@ jobs:
 
   native:
     name: Native UE4SS mod
+    # Needs a token for UE4SS's private UEPseudo submodule: set the repo variable
+    # after adding the UE4SS_GIT_TOKEN secret.
+    if: ${{ vars.UE4SS_SDK_AVAILABLE == 'true' }}
     runs-on: windows-latest
     needs: rust
     steps:
@@ -77,6 +80,8 @@ jobs:
       # headers and builds UE4SS.lib from the official release DLL (no UE source access).
       - name: Bootstrap UE4SS SDK
         shell: pwsh
+        env:
+          UE4SS_GIT_TOKEN: ${{ secrets.UE4SS_GIT_TOKEN }}
         run: ./tools/bootstrap-sdk.ps1
 
       - name: Build mod DLL
@@ -108,3 +113,5 @@ jobs:
           name: RunwayMusic-mod
           path: artifacts/RunwayMusic
           if-no-files-found: error
+
+

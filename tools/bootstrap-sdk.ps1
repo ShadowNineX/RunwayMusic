@@ -58,8 +58,15 @@ Write-Step 'Updating submodules (HTTPS rewrite for SSH URLs)'
 # keys. Environment-scoped git config is inherited by every child git process,
 # including the `git clone` processes `git submodule` spawns, which is why the
 # rewrite cannot live in `.git/config` alone.
+# Private submodules (UE4SS's UEPseudo) need a token with access; public ones
+# work anonymously. `UE4SS_GIT_TOKEN` is read from the environment/CI secret.
 $env:GIT_CONFIG_COUNT = '1'
-$env:GIT_CONFIG_KEY_0 = 'url.https://github.com/.insteadOf'
+if ($env:UE4SS_GIT_TOKEN) {
+    $env:GIT_CONFIG_KEY_0 = "url.https://x-access-token:$($env:UE4SS_GIT_TOKEN)@github.com/.insteadOf"
+}
+else {
+    $env:GIT_CONFIG_KEY_0 = 'url.https://github.com/.insteadOf'
+}
 $env:GIT_CONFIG_VALUE_0 = 'git@github.com:'
 try {
     & git -C $ue4ssRoot submodule update --init --recursive --depth 1
@@ -81,5 +88,6 @@ Write-Step 'SDK ready'
 Write-Host "    source: $ue4ssRoot"
 Write-Host "    headers: $(Join-Path $repoRoot 'build\ue4ss-headers')"
 Write-Host "    import lib: $(Join-Path $repoRoot 'build\ue4ss-v3.0.1\Output\Game__Shipping__Win64\bin\UE4SS.lib')"
+
 
 

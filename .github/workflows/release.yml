@@ -21,6 +21,9 @@ env:
 jobs:
   release:
     name: Build and publish
+    # Requires UE4SS_GIT_TOKEN (a PAT that can read Re-UE4SS/UEPseudo) and the
+    # repo variable UE4SS_SDK_AVAILABLE=true; otherwise publish from a dev box.
+    if: ${{ vars.UE4SS_SDK_AVAILABLE == 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -56,6 +59,8 @@ jobs:
 
       - name: Bootstrap UE4SS SDK
         shell: pwsh
+        env:
+          UE4SS_GIT_TOKEN: ${{ secrets.UE4SS_GIT_TOKEN }}
         run: ./tools/bootstrap-sdk.ps1
 
       - name: Gate (fmt, clippy, tests, native build)
@@ -93,3 +98,4 @@ jobs:
             --title "RunwayMusic $tag" `
             --generate-notes `
             --verify-tag
+
