@@ -57,9 +57,10 @@ namespace
 struct Tuning
 {
     float decay_tau = 0.20f;  // seconds; impulse half-life feel
-    float hard_ratio = 1.70f; // beat_strength needed for onHardBeat
+    float hard_ratio = 1.45f; // beat_strength needed for onHardBeat
     float band_gain = 1.25f;  // visualizer amplitude scaling
     float level_gain = 1.15f; // loudness floor scaling
+    float hard_min_interval_ms = 700.0f; // guaranteed hard-beat cadence
 };
 
 auto tuning() -> const Tuning&
@@ -77,7 +78,8 @@ auto tuning() -> const Tuning&
         };
         const float tau_ms = read("RUNWAY_MUSIC_TAU_MS", 200.0f, 40.0f, 2000.0f);
         out.decay_tau = tau_ms / 1000.0f;
-        out.hard_ratio = read("RUNWAY_MUSIC_HARD_RATIO", 1.70f, 0.5f, 10.0f);
+        out.hard_ratio = read("RUNWAY_MUSIC_HARD_RATIO", 1.45f, 0.5f, 10.0f);
+        out.hard_min_interval_ms = read("RUNWAY_MUSIC_HARD_MIN_MS", 700.0f, 100.0f, 5000.0f);
         out.band_gain = read("RUNWAY_MUSIC_BAND_GAIN", 1.25f, 0.1f, 6.0f);
         out.level_gain = read("RUNWAY_MUSIC_LEVEL_GAIN", 1.15f, 0.1f, 6.0f);
         return out;
@@ -138,6 +140,7 @@ struct Globals
     GateSnapshot gate{};
     float value = kMinValue;
     int64_t last_tick_ns = 0;
+    int64_t last_hard_beat_ns = 0;
     uint32_t last_beat_count = 0;
     bool beat_baseline = false;
     uint32_t status_ticks = 0;
@@ -666,8 +669,20 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
     {
         // The game gates soft and hard beats separately: every accepted onset
         // pulses the soft decor, strong onsets also trigger the hard pulse
-        // (dome, car, hardBeat materials, flipbooks).
-        const bool strong = frame.beat_strength >= tuning().hard_ratio;
+        // (dome, car, hardBeat materials, flipbooks, eye boss).
+        // A cadence floor keeps the hard-only consumers alive when the music
+        // has no strong transients for a while.
+        bool strong = frame.beat_strength >= tuning().hard_ratio;
+        const int64_t since_hard_ms = (now_ns - g.last_hard_beat_ns) / 1'000'000;
+        if (g.last_hard_beat_ns == 0 ||
+            since_hard_ms >= static_cast<int64_t>(tuning().hard_min_interval_ms))
+        {
+            strong = true;
+        }
+        if (strong)
+        {
+            g.last_hard_beat_ns = now_ns;
+        }
         if (auto* soft = reactor->GetFunctionByNameInChain(L"onSoftBeat"))
         {
             reactor->ProcessEvent(soft, nullptr);
@@ -956,6 +971,8 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
         RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
     }
 }
+
+
 
 
 

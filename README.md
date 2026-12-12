@@ -213,9 +213,10 @@ Steam so the game inherits them) and relaunch:
 | `RUNWAY_MUSIC_RMS_FLOOR` | `0.003` | 0.0002–0.2 | Loudness gate; lower = reacts to quiet passages |
 | `RUNWAY_MUSIC_HISTORY` | `43` | 8–200 | Hops of flux history behind the adaptive threshold |
 | `RUNWAY_MUSIC_TAU_MS` | `200` | 40–2000 | `beatValue` decay time; higher = slower glow falloff |
-| `RUNWAY_MUSIC_HARD_RATIO` | `1.70` | 0.5–10 | Beat strength needed for `onHardBeat` (dome/car/hardBeat mats); lower = more hard pulses |
+| `RUNWAY_MUSIC_HARD_RATIO` | `1.45` | 0.5–10 | Beat strength needed for `onHardBeat` (dome/car/boss/hardBeat mats); lower = more hard pulses |
 | `RUNWAY_MUSIC_BAND_GAIN` | `1.25` | 0.1–6 | Visualizer bar amplitude scaling |
-| `RUNWAY_MUSIC_LEVEL_GAIN` | `1.15` | 0.1–6 | Loudness floor scaling of `beatValue` |
+| RUNWAY_MUSIC_LEVEL_GAIN | `1.15` | 0.1–6 | Loudness floor scaling of eatValue |
+| `RUNWAY_MUSIC_HARD_MIN_MS` | `700` | 100–5000 | Guarantees a hard beat at least this often while music is playing, so the eye boss/dome/car never go quiet |
 
 Defaults approximate the shipped `musicParameters` rows: ~100 ms minimum onset
 interval, a threshold a little above the local mean, and a hard/soft split so the
@@ -226,6 +227,7 @@ dome and car only fire on stronger hits while the decor pulses on every beat.
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
 
 
 
