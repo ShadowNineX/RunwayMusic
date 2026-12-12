@@ -101,6 +101,8 @@ struct Globals
     Unreal::UObject* radio_music = nullptr;
     Unreal::UFunction* tick_function = nullptr;
     int32_t tick_hook = -1;
+    Unreal::UFunction* radio_function = nullptr;
+    int32_t radio_hook = -1;
     GateSnapshot gate{};
     float value = kMinValue;
     int64_t last_tick_ns = 0;
@@ -330,7 +332,7 @@ auto capture_gate_snapshot() -> void
 
 auto apply_suppression() -> void
 {
-    if (!resolve_radio())
+    if (!g.gate.captured || !resolve_radio())
     {
         return;
     }
@@ -390,6 +392,34 @@ auto zero_display_arrays(Unreal::UObject* reactor) -> void
 }
 
 // ------------------------------------------------------------- game thread
+
+/// Post-tick on radio_C: runs after the soundtrack's own volume fade and its
+/// ConstantQ update, so muting and band-zeroing cannot be overwritten that frame.
+auto on_radio_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*) -> void
+{
+    auto* radio = context.Context;
+    if (!radio || g.shutdown.load(std::memory_order_acquire))
+    {
+        return;
+    }
+    if (!(g.requested_system_audio.load(std::memory_order_relaxed) &&
+          g.audio_ok.load(std::memory_order_relaxed)))
+    {
+        return;
+    }
+
+    if (g.radio != radio)
+    {
+        g.radio = radio;
+        g.radio_music = nullptr;
+    }
+
+    apply_suppression();
+    if (g.reactor_instance)
+    {
+        zero_display_arrays(g.reactor_instance);
+    }
+}
 
 auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*) -> void
 {
@@ -586,6 +616,13 @@ auto ensure_tick_hook() -> bool
 
 auto release_tick_hook() -> void
 {
+    if (g.radio_function && g.radio_hook >= 0)
+    {
+        g.radio_function->UnregisterHook(g.radio_hook);
+        g.radio_hook = -1;
+        g.radio_function = nullptr;
+    }
+
     if (g.tick_function && g.tick_hook >= 0)
     {
         g.tick_function->UnregisterHook(g.tick_hook);
@@ -594,22 +631,75 @@ auto release_tick_hook() -> void
     }
 }
 
+/// Hook the reactor's own ReceiveTick on the class instance we were just handed
+/// by BeginPlay; no global object lookup needed.
+auto hook_reactor_class(Unreal::UClass* cls) -> void
+{
+    if (g.tick_hook >= 0 || !cls)
+    {
+        return;
+    }
+
+    auto* function = cls->GetFunctionByNameInChain(L"ReceiveTick");
+    if (!function)
+    {
+        log(STR("[RunwayMusic] effectsController_C has no ReceiveTick\n"));
+        return;
+    }
+
+    const int32_t id = function->RegisterPreHook(&on_reactor_tick, nullptr);
+    if (id < 0)
+    {
+        log(STR("[RunwayMusic] RegisterPreHook(ReceiveTick) failed\n"));
+        return;
+    }
+
+    g.tick_function = function;
+    g.tick_hook = id;
+    log(STR("[RunwayMusic] hooked effectsController_C:ReceiveTick\n"));
+}
+
 /// Game-thread bootstrap: the reactor class only exists after its level loads,
 /// so this is the first moment we can find and hook its ReceiveTick.
+/// Matching on the class name avoids any dependency on global object lookup.
 auto on_actor_begin_play(Unreal::AActor* actor) -> void
 {
-    if (!actor || g.tick_hook >= 0 || g.shutdown.load(std::memory_order_acquire))
+    if (!actor || g.shutdown.load(std::memory_order_acquire))
     {
         return;
     }
 
-    auto* cls = find_reactor_class();
-    if (!cls || actor->GetClassPrivate() != cls)
+    auto* cls = actor->GetClassPrivate();
+    if (!cls)
     {
         return;
     }
 
-    ensure_tick_hook();
+    static bool logged_alive = false;
+    if (!logged_alive)
+    {
+        logged_alive = true;
+        log(STR("[RunwayMusic] BeginPlay callback alive\n"));
+    }
+
+    const std::wstring name = cls->GetName();
+    if (name == L"effectsController_C")
+    {
+        hook_reactor_class(cls);
+    }
+    else if (name == L"radio_C" && g.radio_hook < 0)
+    {
+        if (auto* function = cls->GetFunctionByNameInChain(L"ReceiveTick"))
+        {
+            const int32_t id = function->RegisterPostHook(&on_radio_tick, nullptr);
+            if (id >= 0)
+            {
+                g.radio_function = function;
+                g.radio_hook = id;
+                log(STR("[RunwayMusic] hooked radio_C:ReceiveTick\n"));
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------- lifecycle
@@ -676,6 +766,25 @@ public:
             return;
         }
 
+        // Temporary bootstrap diagnostics: proves which lookup works even before
+        // a level containing the reactor has loaded.
+        {
+            static int diag_count = 0;
+            static auto next_diag = std::chrono::steady_clock::now();
+            const auto now = std::chrono::steady_clock::now();
+            if (diag_count < 8 && now >= next_diag)
+            {
+                next_diag = now + std::chrono::seconds(3);
+                ++diag_count;
+                auto* instance = Unreal::UObjectGlobals::FindFirstOf(L"effectsController_C");
+                auto* cls = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(
+                    nullptr, nullptr, kReactorClassPath);
+                auto* fn = cls ? cls->GetFunctionByNameInChain(L"ReceiveTick") : nullptr;
+                Output::send(STR("[RunwayMusic] diag instance={} class={} fn={} hooked={}\n"),
+                             instance ? 1 : 0, cls ? 1 : 0, fn ? 1 : 0,
+                             g.tick_hook >= 0 ? 1 : 0);
+            }
+        }
         // Fallback in case BeginPlay never reaches us (e.g. a mod already loaded
         // before the first level). Also keeps capture recovery alive.
         static bool logged_update = false;
@@ -754,6 +863,9 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
         RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
     }
 }
+
+
+
 
 
 
