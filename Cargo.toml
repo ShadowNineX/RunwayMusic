@@ -1,6 +1,6 @@
 [package]
 name = "runway-music"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "System-audio beat detection for Neodash light reactions"
 license = "MIT"
@@ -28,3 +28,4 @@ cc = "1"
 [profile.release]
 opt-level = 3
 lto = "thin"
+
