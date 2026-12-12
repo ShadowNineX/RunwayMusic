@@ -11,24 +11,35 @@ dome, the car pulse and the visualizer bars all follow what you are listening to
 
 ## Install (players)
 
-Requirements: Neodash with **UE4SS v3.0.1** installed, Windows 10 2004 or newer.
+You need Neodash with **UE4SS v3.0.1** installed, on Windows 10 2004 or newer.
+If there is no `UE4SS.dll` next to `Runway-Win64-Shipping.exe`, install UE4SS
+first: [RE-UE4SS v3.0.1](https://github.com/UE4SS-RE/RE-UE4SS/releases/tag/v3.0.1).
+Other UE4SS versions may work, but v3.0.1 is what the mod is built and tested
+against.
 
 1. Download **`RunwayMusic-vX.Y.Z.zip`** from the
    [Releases](https://github.com/ShadowNineX/RunwayMusic/releases) page.
-2. Extract the `RunwayMusic` folder into
+2. Open the game's mods folder:
    ```
    <Neodash>\Runway\Binaries\Win64\Mods\
    ```
-   You should end up with:
+   (that is the folder that also contains `Runway-Win64-Shipping.exe`).
+3. Extract the zip there. The zip already contains a `RunwayMusic` folder, so
+   after extracting you should see:
    ```
    Mods\RunwayMusic\dlls\main.dll
    Mods\RunwayMusic\enabled.txt
+   Mods\RunwayMusic\INSTALL.txt
    ```
-3. Make sure `Mods\mods.txt` contains:
+   Do not extract into `Mods\RunwayMusic\` — that nests the folder one level too
+   deep and the mod will not load.
+4. Check that `Mods\mods.txt` contains this line (add it if it is missing; leave
+   the other lines alone):
    ```
    RunwayMusic : 1
    ```
-4. Launch Neodash. Start playing music in another app.
+5. Launch Neodash, then start music in another app (Spotify, a browser, a media
+   player).
 
 `UE4SS.log` (next to the game exe) should show:
 
@@ -41,6 +52,9 @@ Requirements: Neodash with **UE4SS v3.0.1** installed, Windows 10 2004 or newer.
 `source=2` means system audio is captured **with the game excluded**, so the
 game's own music/SFX never feed back into the analyser. `source=1` means the
 fallback device mix was used (older Windows) and the game is included.
+
+To uninstall, delete `Mods\RunwayMusic` and remove the `RunwayMusic : 1` line
+from `Mods\mods.txt`.
 
 ## Using it
 

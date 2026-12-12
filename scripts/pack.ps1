@@ -147,6 +147,8 @@ Install:
 
    so that you end up with
    Mods\RunwayMusic\dlls\main.dll and Mods\RunwayMusic\enabled.txt.
+   Do not copy it to Mods\RunwayMusic\RunwayMusic - that nests the folder one
+   level too deep and the mod will not load.
 
 2. Add this line to <Neodash>\Runway\Binaries\Win64\Mods\mods.txt
    (or use scripts\pack.ps1 -Install, which does steps 1-2):
@@ -156,8 +158,9 @@ Install:
 3. Launch the game. The mod starts its own audio capture thread; no separate
    process is required.
 
-Note: the game's own music also writes beatValue. Mute in-game music while
-using this, or the lights will double-trigger.
+Note: in system-audio mode the mod mutes the in-game soundtrack and disables its
+beat detection, so the game's own music cannot double-trigger the lights. Press
+F9 to switch back to the vanilla music.
 
 See README.md for troubleshooting.
 '@
