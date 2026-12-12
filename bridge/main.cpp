@@ -589,13 +589,15 @@ auto ensure_tick_hook() -> bool
         return true;
     }
 
-    auto* cls = find_reactor_class();
-    if (!cls)
+    // Function lookup must run on an instance: `GetFunctionByNameInChain` walks
+    // `GetClassPrivate()`, which is UClass itself when called on a class object.
+    auto* instance = Unreal::UObjectGlobals::FindFirstOf(L"effectsController_C");
+    if (!instance)
     {
         return false;
     }
 
-    auto* function = cls->GetFunctionByNameInChain(L"ReceiveTick");
+    auto* function = instance->GetFunctionByNameInChain(L"ReceiveTick");
     if (!function)
     {
         return false;
@@ -631,16 +633,17 @@ auto release_tick_hook() -> void
     }
 }
 
-/// Hook the reactor's own ReceiveTick on the class instance we were just handed
-/// by BeginPlay; no global object lookup needed.
-auto hook_reactor_class(Unreal::UClass* cls) -> void
+/// Hook the reactor's own ReceiveTick on the instance BeginPlay handed us.
+/// The lookup runs on the instance because `GetFunctionByNameInChain` uses
+/// `GetClassPrivate()`, which on a UClass pointer is the metaclass.
+auto hook_reactor(Unreal::UObject* actor) -> void
 {
-    if (g.tick_hook >= 0 || !cls)
+    if (g.tick_hook >= 0 || !actor)
     {
         return;
     }
 
-    auto* function = cls->GetFunctionByNameInChain(L"ReceiveTick");
+    auto* function = actor->GetFunctionByNameInChain(L"ReceiveTick");
     if (!function)
     {
         log(STR("[RunwayMusic] effectsController_C has no ReceiveTick\n"));
@@ -685,11 +688,11 @@ auto on_actor_begin_play(Unreal::AActor* actor) -> void
     const std::wstring name = cls->GetName();
     if (name == L"effectsController_C")
     {
-        hook_reactor_class(cls);
+        hook_reactor(actor);
     }
     else if (name == L"radio_C" && g.radio_hook < 0)
     {
-        if (auto* function = cls->GetFunctionByNameInChain(L"ReceiveTick"))
+        if (auto* function = actor->GetFunctionByNameInChain(L"ReceiveTick"))
         {
             const int32_t id = function->RegisterPostHook(&on_radio_tick, nullptr);
             if (id >= 0)
@@ -779,7 +782,7 @@ public:
                 auto* instance = Unreal::UObjectGlobals::FindFirstOf(L"effectsController_C");
                 auto* cls = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(
                     nullptr, nullptr, kReactorClassPath);
-                auto* fn = cls ? cls->GetFunctionByNameInChain(L"ReceiveTick") : nullptr;
+                auto* fn = instance ? instance->GetFunctionByNameInChain(L"ReceiveTick") : nullptr;
                 Output::send(STR("[RunwayMusic] diag instance={} class={} fn={} hooked={}\n"),
                              instance ? 1 : 0, cls ? 1 : 0, fn ? 1 : 0,
                              g.tick_hook >= 0 ? 1 : 0);
@@ -863,6 +866,8 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
         RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
     }
 }
+
+
 
 
 
