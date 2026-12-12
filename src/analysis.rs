@@ -53,9 +53,9 @@ pub struct AnalyzerConfig {
 impl Default for AnalyzerConfig {
     fn default() -> Self {
         Self {
-            min_beat_interval: std::time::Duration::from_millis(160),
-            threshold_sigma: 1.75,
-            flux_floor: 0.018,
+            min_beat_interval: std::time::Duration::from_millis(220),
+            threshold_sigma: 2.0,
+            flux_floor: 0.020,
             rms_floor: 0.005,
             history_len: 43,
             cqt_start_hz: 40.0,
@@ -65,7 +65,7 @@ impl Default for AnalyzerConfig {
             loudness_low_hz: 20.0,
             loudness_high_hz: 8_000.0,
             noise_floor_db: -60.0,
-            loudness_gate: 0.55,
+            loudness_gate: 0.90,
         }
     }
 }
@@ -270,16 +270,17 @@ impl Analyzer {
         let loudness_db = 20.0 * band_energy.sqrt().max(1.0e-9).log10();
         // LoudnessNRT normalises against the loudest content it has analysed,
         // not absolute dBFS, so use an adaptive peak with a slow release.
-        self.loudness_peak_db = self.loudness_peak_db.max(loudness_db) - 0.001;
+        self.loudness_peak_db = self.loudness_peak_db.max(loudness_db) - 0.00002;
         let floor_db = -90.0f32;
         let span = (self.loudness_peak_db - floor_db).max(20.0);
         let loudness = ((loudness_db - floor_db) / span).clamp(0.0, 1.0);
 
-        // Half-wave rectified spectral flux (summed over bins; a broadband
-        // onset produces a much larger value than a pure low tone).
+        // Half-wave rectified spectral flux over the music band (20 Hz - 8 kHz,
+        // the same window LoudnessNRT analyses). Ignoring >8 kHz stops hi-hats
+        // and cymbal noise from registering as extra beats.
         let mut flux = 0.0f32;
-        for (m, p) in magnitude.iter().zip(&self.prev_magnitude) {
-            let d = m - p;
+        for index in loud_lo..loud_hi {
+            let d = magnitude[index] - self.prev_magnitude[index];
             if d > 0.0 {
                 flux += d;
             }
@@ -330,7 +331,7 @@ impl Analyzer {
             let slice = &magnitude[*b0..*b1];
             let mean = slice.iter().sum::<f32>() / slice.len() as f32;
             let db = 20.0 * mean.max(1.0e-9).log10();
-            self.band_peak_db[band] = self.band_peak_db[band].max(db) - 0.001;
+            self.band_peak_db[band] = self.band_peak_db[band].max(db) - 0.00002;
             let span = (self.band_peak_db[band] + 90.0).max(20.0);
             let normalised = ((db + 90.0) / span).clamp(0.0, 1.0);
             // radio_C divides each sampled Constant-Q band by 2.

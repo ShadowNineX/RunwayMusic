@@ -208,14 +208,14 @@ Steam so the game inherits them) and relaunch:
 | Variable | Default | Range | Effect |
 | --- | --- | --- | --- |
 | `RUNWAY_MUSIC_EXCLUDE_SELF` | `1` | 0/1 | Capture system audio **excluding this game** (process loopback). `0` captures the device mix, game audio included |
-| `RUNWAY_MUSIC_MIN_INTERVAL_MS` | `160` | 20-1000 | Minimum spacing between beats (the game uses 100-500 ms per song) |
-| `RUNWAY_MUSIC_SIGMA` | `1.75` | 0.5-5 | Adaptive threshold multiplier; lower = more beats |
-| `RUNWAY_MUSIC_FLUX_FLOOR` | `0.018` | 0.0005-0.2 | Absolute onset floor; lower = quieter hits count |
+| `RUNWAY_MUSIC_MIN_INTERVAL_MS` | `220` | 20-1000 | Minimum spacing between beats (the game uses 100-500 ms per song) |
+| `RUNWAY_MUSIC_SIGMA` | `2.0` | 0.5-5 | Adaptive threshold multiplier; lower = more beats |
+| `RUNWAY_MUSIC_FLUX_FLOOR` | `0.020` | 0.0005-0.2 | Absolute onset floor; lower = quieter hits count |
 | `RUNWAY_MUSIC_RMS_FLOOR` | `0.005` | 0.0002-0.2 | Loudness gate; lower = reacts to quiet passages |
 | `RUNWAY_MUSIC_HISTORY` | `43` | 8-200 | Hops of flux history behind the adaptive threshold |
-| `RUNWAY_MUSIC_TAU_MS` | `350` | 40-2000 | `beatValue` decay time; higher = slower glow falloff |
-| `RUNWAY_MUSIC_HARD_RATIO` | `1.60` | 0.5-10 | Beat strength needed for `onHardBeat` (dome/car/boss/hardBeat mats); lower = more hard pulses |
-| `RUNWAY_MUSIC_HARD_MIN_MS` | `900` | 100-5000 | Guarantees a hard beat at least this often while music is playing |
+| `RUNWAY_MUSIC_TAU_MS` | `300` | 40-2000 | `beatValue` decay time; higher = slower glow falloff |
+| `RUNWAY_MUSIC_HARD_RATIO` | `1.55` | 0.5-10 | Beat strength needed for `onHardBeat` (dome/car/boss/hardBeat mats); lower = more hard pulses |
+| `RUNWAY_MUSIC_HARD_MIN_MS` | `1000` | 100-5000 | Guarantees a hard beat at least this often while music is playing |
 | `RUNWAY_MUSIC_BAND_GAIN` | `1.0` | 0.1-6 | Extra visualizer gain on top of the Rust band gain |
 | `RUNWAY_MUSIC_CQT_START_HZ` | `40` | 10-2000 | First Constant-Q band centre (`StartingFrequency`) |
 | `RUNWAY_MUSIC_CQT_BANDS` | `48` | 8-96 | Total Constant-Q bands (`NumBands` clamp in the shipped settings) |
@@ -253,6 +253,7 @@ cooked asset, so the geometry is env-tunable and defaults to the measured 48 ban
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
 
 
 
