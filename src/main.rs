@@ -11,7 +11,7 @@
 
 use std::error::Error;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -30,6 +30,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(2);
 
 struct Options {
     file: Option<PathBuf>,
+    csv: Option<PathBuf>,
     quiet: bool,
     list: bool,
     self_test: bool,
@@ -89,6 +90,11 @@ fn run_engine(opts: &Options) -> Result<(), Box<dyn Error>> {
     };
     let mut sink_failures = 0u32;
 
+    let mut csv = match &opts.csv {
+        Some(path) => Some(CsvSink::new(path)?),
+        None => None,
+    };
+
     let mut last_status = Instant::now();
     let mut last_frame: Option<RunwayFrame> = None;
 
@@ -108,6 +114,17 @@ fn run_engine(opts: &Options) -> Result<(), Box<dyn Error>> {
             got_frame = true;
             last_frame = Some(frame);
             let t_ms = frame_time_ms(&frame, sample_rate);
+
+            let mut disable_csv = false;
+            if let Some(sink) = csv.as_mut() {
+                if let Err(err) = sink.write(&frame, t_ms) {
+                    eprintln!("warning: csv write failed: {err}");
+                    disable_csv = true;
+                }
+            }
+            if disable_csv {
+                csv = None;
+            }
 
             let mut disable_sink = false;
             if let Some(file_sink) = sink.as_mut() {
@@ -252,6 +269,65 @@ fn last_error() -> String {
     String::from_utf8_lossy(&buf[..len.min(buf.len())]).into_owned()
 }
 
+/// Appends one CSV row per analysed frame for offline comparison.
+///
+/// `t_ms` is stream time (monotonic from capture start), so a comparison script
+/// can find the first audible frame and rebase everything to "song position 0".
+struct CsvSink {
+    writer: BufWriter<File>,
+    pending: u32,
+}
+
+impl CsvSink {
+    fn new(path: &Path) -> std::io::Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let file = File::create(path)?;
+        let mut writer = BufWriter::new(file);
+        writeln!(
+            writer,
+            "t_ms,beat,beat_count,strength,rms,peak,b0,b1,b2,b3,b4,b5,b6,b7"
+        )?;
+        Ok(Self { writer, pending: 0 })
+    }
+
+    fn write(&mut self, frame: &RunwayFrame, t_ms: u32) -> std::io::Result<()> {
+        writeln!(
+            self.writer,
+            "{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+            t_ms,
+            frame.beat,
+            frame.beat_count,
+            frame.beat_strength,
+            frame.rms,
+            frame.peak,
+            frame.bands[0],
+            frame.bands[1],
+            frame.bands[2],
+            frame.bands[3],
+            frame.bands[4],
+            frame.bands[5],
+            frame.bands[6],
+            frame.bands[7]
+        )?;
+        self.pending += 1;
+        if self.pending >= 100 {
+            self.pending = 0;
+            self.writer.flush()?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for CsvSink {
+    fn drop(&mut self) {
+        let _ = self.writer.flush();
+    }
+}
+
 /// Writes the newest frame atomically-ish: `<path>.tmp` then rename over `<path>`.
 struct FrameSink {
     path: PathBuf,
@@ -287,6 +363,7 @@ impl FrameSink {
 fn parse_args() -> Result<Options, String> {
     let mut opts = Options {
         file: None,
+        csv: None,
         quiet: false,
         list: false,
         self_test: false,
@@ -302,6 +379,12 @@ fn parse_args() -> Result<Options, String> {
                     .next()
                     .ok_or_else(|| "--file requires a path argument".to_string())?;
                 opts.file = Some(PathBuf::from(path));
+            }
+            "--csv" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| "--csv requires a path argument".to_string())?;
+                opts.csv = Some(PathBuf::from(path));
             }
             "--quiet" | "-q" => opts.quiet = true,
             "--list" => opts.list = true,
@@ -321,10 +404,12 @@ fn print_usage() {
 System-audio loopback beat detector (dev harness for the UE4SS engine).
 
 Usage:
-  runway-music [--file <path>] [--quiet] [--list] [--self-test]
+  runway-music [--file <path>] [--csv <path>] [--quiet] [--list] [--self-test]
 
 Options:
   --file <path>  Mirror the newest 68-byte frame to <path> (atomic rename).
+  --csv <path>   Append one row per analysed frame (t, beat, bands...) for
+                 offline comparison against the game's cooked NRT data.
   --quiet, -q    Only print beat lines (level bars suppressed).
   --list         Print the default render device and exit.
   --self-test    Start, poll for ~500 ms, stop, and print the result.

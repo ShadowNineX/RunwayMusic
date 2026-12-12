@@ -14,7 +14,7 @@ use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use crate::frame::{BeatFrame, NUM_BANDS};
 
 /// FFT window size (~23 ms at 44.1 kHz).
-pub const WINDOW: usize = 2048;
+pub const WINDOW: usize = 1024;
 /// Hop size (~11.6 ms at 44.1 kHz).
 pub const HOP: usize = 256;
 
@@ -81,6 +81,18 @@ impl AnalyzerConfig {
     /// * `RUNWAY_MUSIC_HISTORY` (8..200)
     pub fn from_env() -> Self {
         let mut config = Self::default();
+
+        // `RUNWAY_MUSIC_FEEL=game` approximates the shipped per-song gates
+        // (about one pulse per second on a four-on-the-floor track); the default
+        // `musical` follows the actual beat grid (125 BPM -> ~2 pulses/s).
+        if std::env::var("RUNWAY_MUSIC_FEEL")
+            .map(|value| value.eq_ignore_ascii_case("game"))
+            .unwrap_or(false)
+        {
+            config.min_beat_interval = std::time::Duration::from_millis(480);
+            config.loudness_gate = 0.88;
+            config.threshold_sigma = 2.15;
+        }
 
         if let Some(value) = parse_env::<u64>("RUNWAY_MUSIC_MIN_INTERVAL_MS")
             .filter(|value| (20..=1000).contains(value))

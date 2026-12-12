@@ -207,6 +207,7 @@ Steam so the game inherits them) and relaunch:
 
 | Variable | Default | Range | Effect |
 | --- | --- | --- | --- |
+| `RUNWAY_MUSIC_FEEL` | `musical` | musical/game | `game` approximates the shipped per-song gates (~1 pulse/s); `musical` follows the beat grid |
 | `RUNWAY_MUSIC_EXCLUDE_SELF` | `1` | 0/1 | Capture system audio **excluding this game** (process loopback). `0` captures the device mix, game audio included |
 | `RUNWAY_MUSIC_MIN_INTERVAL_MS` | `340` | 20-1000 | Minimum spacing between beats (the game uses 100-500 ms per song) |
 | `RUNWAY_MUSIC_SIGMA` | `2.0` | 0.5-5 | Adaptive threshold multiplier; lower = more beats |
@@ -248,11 +249,38 @@ same eight centres from a Constant-Q geometry (`RUNWAY_MUSIC_CQT_START_HZ`,
 `RUNWAY_MUSIC_CQT_BANDS`, `RUNWAY_MUSIC_CQT_PER_OCTAVE`) and applies the same `/2`
 gain. The exact `NumBands` is an engine default that is not serialised in the
 cooked asset, so the geometry is env-tunable and defaults to the measured 48 bands at 40 Hz / 12 per octave (fitted by correlating the cooked NRT spectrum with the decoded OGG).
+## Comparing against the game
+
+The harness can log every analysed frame, so a capture can be checked against the
+game's own analysis for the same song:
+
+```powershell
+# 1. start the capture, then press play on the song from 0:00 after the prompt
+pwsh -File scripts\capture-song.ps1 -Name showdown -Seconds 120
+
+# 2. score it against the game's gated beats for that track
+pwsh -File scripts\compare-capture.ps1 `
+  -Capture captures\showdown.csv `
+  -Reference data\reference\showdown_beats.csv
+```
+
+`capture-song.ps1` records `t_ms, beat, beat_count, strength, rms, peak, bands0..7`
+per frame; `compare-capture.ps1` finds song position 0 from the leading silence,
+allows for output latency, and prints precision/recall/F1 plus the detected BPM.
+`data\reference\showdown_beats.csv` is the game's soft-gate beat train for
+`F.O.O.L - Showdown`, produced by replaying its `musicParameters` thresholds over
+the cooked `NRT_constant_showdown` data.
+
+Expected: the musical feel tracks the tempo (0.48 s at 125 BPM); the game's own
+gate fires roughly half as often on that track. `RUNWAY_MUSIC_FEEL=game` shifts the
+detector toward the game's cadence if you prefer that look.
 ## Where the game logic lives
 
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
+
 
 
 
