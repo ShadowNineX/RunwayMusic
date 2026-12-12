@@ -72,6 +72,7 @@ try {
     }
 
     $cargoVersion = Get-CargoVersion
+    $verified = $false
     if (-not $Version) { $Version = $cargoVersion }
     $tag = "v$Version"
 
@@ -96,6 +97,7 @@ try {
             & (Join-Path $PSScriptRoot 'release.ps1') -Version $Version -NoPush
             if ($LASTEXITCODE -ne 0) { throw 'release.ps1 failed.' }
             $hasTag = $true
+            $verified = $true
         }
     }
     elseif (-not $hasTag) {
@@ -122,6 +124,12 @@ try {
             Write-Plan "gh release create $tag"
         }
         return
+    }
+
+    if (-not $verified) {
+        Write-Step 'Running scripts\verify.ps1'
+        & (Join-Path $PSScriptRoot 'verify.ps1')
+        if ($LASTEXITCODE -ne 0) { throw 'verify.ps1 failed.' }
     }
 
     Write-Step 'Building and staging the bundle'
@@ -193,3 +201,4 @@ Requires UE4SS v3.0.1 and Windows 10 2004+ (process loopback). ``UE4SS.log`` sho
 finally {
     Pop-Location
 }
+
