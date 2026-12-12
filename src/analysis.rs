@@ -31,10 +31,14 @@ pub struct AnalyzerConfig {
     pub rms_floor: f32,
     /// How many hops of flux history feed the adaptive threshold (~0.5 s).
     pub history_len: usize,
-    /// Lowest band edge in Hz.
-    pub band_low_hz: f32,
-    /// Highest band edge in Hz.
-    pub band_high_hz: f32,
+    /// First Constant-Q band centre, matching `StartingFrequency`.
+    pub cqt_start_hz: f32,
+    /// Total Constant-Q bands (`NumBands`, 1..96 in the shipped settings).
+    pub cqt_bands: u32,
+    /// Bands per octave (`NumBandsPerOctave`).
+    pub cqt_per_octave: f32,
+    /// Display gain; the game divides each sampled CQT band by 2.
+    pub band_gain: f32,
     /// Loudness analysis window, matching LoudnessNRT's MinimumFrequency.
     pub loudness_low_hz: f32,
     /// Loudness analysis window, matching LoudnessNRT's MaximumFrequency (8000 in
@@ -54,8 +58,10 @@ impl Default for AnalyzerConfig {
             flux_floor: 0.018,
             rms_floor: 0.005,
             history_len: 43,
-            band_low_hz: 35.0,
-            band_high_hz: 16_000.0,
+            cqt_start_hz: 40.0,
+            cqt_bands: 96,
+            cqt_per_octave: 12.0,
+            band_gain: 0.5,
             loudness_low_hz: 20.0,
             loudness_high_hz: 8_000.0,
             noise_floor_db: -60.0,
@@ -101,15 +107,25 @@ impl AnalyzerConfig {
         {
             config.history_len = value;
         }
-        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_BAND_LOW_HZ")
+        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_CQT_START_HZ")
             .filter(|value| (10.0..=2_000.0).contains(value))
         {
-            config.band_low_hz = value;
+            config.cqt_start_hz = value;
         }
-        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_BAND_HIGH_HZ")
-            .filter(|value| (500.0..=20_000.0).contains(value))
+        if let Some(value) =
+            parse_env::<u32>("RUNWAY_MUSIC_CQT_BANDS").filter(|value| (8..=96).contains(value))
         {
-            config.band_high_hz = value;
+            config.cqt_bands = value;
+        }
+        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_CQT_PER_OCTAVE")
+            .filter(|value| (1.0..=24.0).contains(value))
+        {
+            config.cqt_per_octave = value;
+        }
+        if let Some(value) =
+            parse_env::<f32>("RUNWAY_MUSIC_BAND_GAIN").filter(|value| (0.05..=4.0).contains(value))
+        {
+            config.band_gain = value;
         }
         if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_LOUDNESS_GATE")
             .filter(|value| (0.0..=1.0).contains(value))
@@ -162,14 +178,19 @@ impl Analyzer {
         let loud_lo = ((config.loudness_low_hz / bin_hz).round() as usize).clamp(1, WINDOW / 2 - 1);
         let loud_hi =
             ((config.loudness_high_hz / bin_hz).round() as usize).clamp(loud_lo + 1, WINDOW / 2);
+        // radio_C samples the Constant-Q array at `i * (bands - 1) / 7` for the
+        // eight display slots (integer division), then divides each value by 2.
+        // Reproduce the same centres over a Constant-Q geometry so every display
+        // band listens to the same part of the spectrum as the game.
         let mut band_bins = [(0usize, 0usize); NUM_BANDS];
+        let bands = config.cqt_bands.max(2) as usize;
+        let edges = bands.saturating_sub(1);
         for (band, slot) in band_bins.iter_mut().enumerate() {
-            let t0 = band as f32 / NUM_BANDS as f32;
-            let t1 = (band + 1) as f32 / NUM_BANDS as f32;
-            let f0 = config.band_low_hz * (config.band_high_hz / config.band_low_hz).powf(t0);
-            let f1 = config.band_low_hz * (config.band_high_hz / config.band_low_hz).powf(t1);
-            let b0 = ((f0 / bin_hz).round() as usize).clamp(1, WINDOW / 2 - 1);
-            let b1 = ((f1 / bin_hz).round() as usize).clamp(b0 + 1, WINDOW / 2);
+            let cqt_index = (band * edges / (NUM_BANDS - 1)) as f32;
+            let center = config.cqt_start_hz * 2.0f32.powf(cqt_index / config.cqt_per_octave);
+            let half_width = center * (2.0f32.powf(1.0 / config.cqt_per_octave) - 1.0) * 0.75;
+            let b0 = (((center - half_width) / bin_hz).round() as usize).clamp(1, WINDOW / 2 - 2);
+            let b1 = (((center + half_width) / bin_hz).round() as usize).clamp(b0 + 1, WINDOW / 2);
             *slot = (b0, b1);
         }
 
@@ -294,8 +315,9 @@ impl Analyzer {
         // Log bands as a 0..1 energy.
         let mut bands = [0.0f32; NUM_BANDS];
         for (band, (b0, b1)) in self.band_bins.iter().enumerate() {
-            let peak = magnitude[*b0..*b1].iter().fold(0.0f32, |a, b| a.max(*b));
-            bands[band] = (peak * 2.0).min(1.0).sqrt();
+            let slice = &magnitude[*b0..*b1];
+            let mean = slice.iter().sum::<f32>() / slice.len() as f32;
+            bands[band] = (mean * self.config.band_gain).clamp(0.0, 1.0);
         }
 
         self.seq = self.seq.wrapping_add(1);
@@ -361,13 +383,21 @@ mod tests {
     }
 
     #[test]
-    fn bands_see_a_high_sine() {
+    fn bands_see_a_tone_at_a_sampled_cqt_centre() {
+        // With the default CQT geometry (40 Hz, 96 bands, 12/octave) radio_C
+        // samples band indices 0, 13, 27, 40, 54, 67, 81, 95; display slot 6 is
+        // centred near 4305 Hz.
         let mut analyzer = Analyzer::new(48_000, AnalyzerConfig::default());
-        let tone = sine(48_000, 8_000.0, 0.5, 0.5);
+        let tone = sine(48_000, 4_305.0, 0.5, 0.5);
         let frames = analyzer.push(&tone);
         let last = frames.last().expect("frames");
-        let low: f32 = last.bands[..2].iter().sum();
-        let high: f32 = last.bands[6..].iter().sum();
-        assert!(high > low, "bands: {:?}", last.bands);
+        let peak_band = last
+            .bands
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .map(|(index, _)| index)
+            .expect("bands");
+        assert_eq!(peak_band, 6, "bands: {:?}", last.bands);
     }
 }

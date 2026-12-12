@@ -216,7 +216,10 @@ Steam so the game inherits them) and relaunch:
 | `RUNWAY_MUSIC_TAU_MS` | `350` | 40-2000 | `beatValue` decay time; higher = slower glow falloff |
 | `RUNWAY_MUSIC_HARD_RATIO` | `1.60` | 0.5-10 | Beat strength needed for `onHardBeat` (dome/car/boss/hardBeat mats); lower = more hard pulses |
 | `RUNWAY_MUSIC_HARD_MIN_MS` | `900` | 100-5000 | Guarantees a hard beat at least this often while music is playing |
-| `RUNWAY_MUSIC_BAND_GAIN` | `1.25` | 0.1-6 | Visualizer bar amplitude scaling |
+| `RUNWAY_MUSIC_BAND_GAIN` | `1.0` | 0.1-6 | Extra visualizer gain on top of the Rust band gain |
+| `RUNWAY_MUSIC_CQT_START_HZ` | `40` | 10-2000 | First Constant-Q band centre (`StartingFrequency`) |
+| `RUNWAY_MUSIC_CQT_BANDS` | `96` | 8-96 | Total Constant-Q bands (`NumBands` clamp in the shipped settings) |
+| `RUNWAY_MUSIC_CQT_PER_OCTAVE` | `12` | 1-24 | Bands per octave (`NumBandsPerOctave`) |
 | `RUNWAY_MUSIC_LEVEL_GAIN` | `0` | 0-6 | Continuous brightness floor; `0` matches the game (lights move only on beats) |
 
 Defaults approximate the shipped `musicParameters` rows: ~160 ms minimum onset
@@ -237,18 +240,20 @@ are observable in the cooked assets:
 | `LoudnessNRT.MaximumFrequency` | `8000` Hz | loudness is computed from the 20–8000 Hz bins |
 | `LoudnessNRT` noise floor / curve | −60 dB, curve C | loudness normalised from dBFS over a −60 dB floor (curve C approximated) |
 | `bDownmixToMono` | `true` (ConstantQ + Onset) | capture is downmixed to mono before the FFT |
-| Display bands | 8 (`numberOfDisplayFrequencies`, `amplitude0..7`) | 8 log-spaced bands, env-tunable |
+| Display bands | 8 (`numberOfDisplayFrequencies`), sampled at `i * (bands-1)/7`, value `/2` | 8 display slots computed from the same Constant-Q centres, same gain |
 
-`RUNWAY_MUSIC_BAND_LOW_HZ` / `RUNWAY_MUSIC_BAND_HIGH_HZ` change the visualizer band
-edges, and `RUNWAY_MUSIC_LOUDNESS_GATE` sets the normalised loudness a beat needs.
-The ConstantQ band count lives in engine defaults (not serialised in the asset), so
-the eight display bands are an approximation of the game's stride over its
-Constant-Q bins rather than a bit-exact copy.
+`radio_C` selects its eight visualizer values as
+`target[i] = ConstantQ[i * ((NumBands - 1) / 7)] / 2`, so the Rust side derives the
+same eight centres from a Constant-Q geometry (`RUNWAY_MUSIC_CQT_START_HZ`,
+`RUNWAY_MUSIC_CQT_BANDS`, `RUNWAY_MUSIC_CQT_PER_OCTAVE`) and applies the same `/2`
+gain. The exact `NumBands` is an engine default that is not serialised in the
+cooked asset, so the geometry is env-tunable and defaults to 40 Hz / 96 / 12.
 ## Where the game logic lives
 
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
 
 
 
