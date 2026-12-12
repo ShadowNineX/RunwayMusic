@@ -258,10 +258,11 @@ game's own analysis for the same song:
 # 1. start the capture, then press play on the song from 0:00 after the prompt
 pwsh -File scripts\capture-song.ps1 -Name showdown -Seconds 120
 
-# 2. score it against the game's gated beats for that track
+# 2. score it against the game's gated beats and band curves for that track
 pwsh -File scripts\compare-capture.ps1 `
   -Capture captures\showdown.csv `
-  -Reference data\reference\showdown_beats.csv
+  -Reference data\reference\showdown_beats.csv `
+  -BandReference data\reference\showdown_bands.csv
 ```
 
 `capture-song.ps1` records `t_ms, beat, beat_count, strength, rms, peak, bands0..7`
@@ -271,14 +272,17 @@ allows for output latency, and prints precision/recall/F1 plus the detected BPM.
 `F.O.O.L - Showdown`, produced by replaying its `musicParameters` thresholds over
 the cooked `NRT_constant_showdown` data.
 
-Expected: the musical feel tracks the tempo (0.48 s at 125 BPM); the game's own
-gate fires roughly half as often on that track. `RUNWAY_MUSIC_FEEL=game` shifts the
-detector toward the game's cadence if you prefer that look.
+The band correlation is the parity signal: the eight display bands should track to
+~0.85 mean on real playback. Beat precision against the game reference is lower by
+design, because the reference is the game's *gated* subset (roughly one pulse per
+second on Showdown) while the detector fires on its own cadence/phase. `RUNWAY_MUSIC_FEEL=game`
+shifts the detector toward the game's cadence if you prefer that look.
 ## Where the game logic lives
 
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
 
 
 
