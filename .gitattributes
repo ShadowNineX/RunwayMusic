@@ -1,0 +1,17 @@
+* text=auto eol=lf
+
+# Windows scripts keep CRLF so they behave in cmd.exe and older PowerShell hosts.
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary artefacts
+*.png binary
+*.jpg binary
+*.dll binary
+*.exe binary
+*.lib binary
+*.pdb binary
+*.obj binary
+*.zip binary

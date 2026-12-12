@@ -1,0 +1,284 @@
+//! Spectral-flux onset detection, tuned to feel like Neodash's own beat gates.
+//!
+//! The game itself uses offline `UOnsetNRT` curves with a `musicParameters` row
+//! (`onsetInterval`, `onsetStrengthThreshold`, `loudnessNormalizedThreshold`,
+//! plus softer "softbeat" gates). We cannot pre-analyse arbitrary system audio,
+//! so this module reproduces the same shape in real time: FFT magnitudes,
+//! half-wave-rectified spectral flux, an adaptive mean+k·σ threshold, a minimum
+//! interval, and a loudness gate.
+
+use std::sync::Arc;
+
+use rustfft::{num_complex::Complex32, Fft, FftPlanner};
+
+use crate::frame::{BeatFrame, NUM_BANDS};
+
+/// FFT window size (~23 ms at 44.1 kHz).
+pub const WINDOW: usize = 1024;
+/// Hop size (~11.6 ms at 44.1 kHz).
+pub const HOP: usize = 512;
+
+/// Tunables exposed to the CLI / future config.
+#[derive(Clone, Debug)]
+pub struct AnalyzerConfig {
+    /// Ignore beats closer together than this (game uses 100–500 ms).
+    pub min_beat_interval: std::time::Duration,
+    /// Adaptive threshold multiplier on the local standard deviation.
+    pub threshold_sigma: f32,
+    /// Absolute flux floor so silence cannot trigger.
+    pub flux_floor: f32,
+    /// Broadband RMS floor so quiet passages cannot trigger.
+    pub rms_floor: f32,
+    /// How many hops of flux history feed the adaptive threshold (~0.5 s).
+    pub history_len: usize,
+    /// Lowest band edge in Hz.
+    pub band_low_hz: f32,
+    /// Highest band edge in Hz.
+    pub band_high_hz: f32,
+}
+
+impl Default for AnalyzerConfig {
+    fn default() -> Self {
+        Self {
+            min_beat_interval: std::time::Duration::from_millis(110),
+            threshold_sigma: 1.6,
+            flux_floor: 0.015,
+            rms_floor: 0.004,
+            history_len: 43,
+            band_low_hz: 30.0,
+            band_high_hz: 16_000.0,
+        }
+    }
+}
+
+/// Converts a stream of mono samples into [`BeatFrame`]s.
+pub struct Analyzer {
+    sample_rate: f32,
+    fft: Arc<dyn Fft<f32>>,
+    window: Vec<f32>,
+    pending: Vec<f32>,
+    prev_magnitude: Vec<f32>,
+    flux_history: Vec<f32>,
+    band_bins: [(usize, usize); NUM_BANDS],
+    config: AnalyzerConfig,
+    /// Sample position of the last accepted beat, in stream time.
+    last_beat_sample: Option<u64>,
+    /// Samples consumed so far. Audio time, not wall-clock time, so a burst of
+    /// frames from a slow reader still respects the minimum beat interval.
+    samples_processed: u64,
+    /// `min_beat_interval` expressed in samples.
+    min_beat_samples: u64,
+    seq: u32,
+}
+
+impl Analyzer {
+    pub fn new(sample_rate: u32, config: AnalyzerConfig) -> Self {
+        let mut planner = FftPlanner::new();
+        let fft = planner.plan_fft_forward(WINDOW);
+
+        let window = (0..WINDOW)
+            .map(|i| {
+                let x = std::f32::consts::TAU * i as f32 / (WINDOW as f32 - 1.0);
+                0.5 - 0.5 * x.cos() // Hann
+            })
+            .collect();
+
+        let bin_hz = sample_rate as f32 / WINDOW as f32;
+        let mut band_bins = [(0usize, 0usize); NUM_BANDS];
+        for (band, slot) in band_bins.iter_mut().enumerate() {
+            let t0 = band as f32 / NUM_BANDS as f32;
+            let t1 = (band + 1) as f32 / NUM_BANDS as f32;
+            let f0 = config.band_low_hz * (config.band_high_hz / config.band_low_hz).powf(t0);
+            let f1 = config.band_low_hz * (config.band_high_hz / config.band_low_hz).powf(t1);
+            let b0 = ((f0 / bin_hz).round() as usize).clamp(1, WINDOW / 2 - 1);
+            let b1 = ((f1 / bin_hz).round() as usize).clamp(b0 + 1, WINDOW / 2);
+            *slot = (b0, b1);
+        }
+
+        Self {
+            sample_rate: sample_rate as f32,
+            fft,
+            window,
+            pending: Vec::with_capacity(WINDOW * 2),
+            prev_magnitude: vec![0.0; WINDOW / 2],
+            flux_history: Vec::with_capacity(config.history_len),
+            band_bins,
+            min_beat_samples: (config.min_beat_interval.as_secs_f64() * sample_rate as f64).round()
+                as u64,
+            config,
+            last_beat_sample: None,
+            samples_processed: 0,
+            seq: 0,
+        }
+    }
+
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
+    /// Push mono samples; returns one frame per completed hop.
+    pub fn push(&mut self, mono: &[f32]) -> Vec<BeatFrame> {
+        self.pending.extend_from_slice(mono);
+
+        let mut frames = Vec::new();
+        while self.pending.len() >= WINDOW {
+            let block: Vec<f32> = self.pending[..WINDOW].to_vec();
+            frames.push(self.analyse(&block));
+            self.pending.drain(..HOP);
+        }
+        frames
+    }
+
+    fn analyse(&mut self, block: &[f32]) -> BeatFrame {
+        // Broadband level.
+        let mut sum_sq = 0.0f32;
+        let mut peak = 0.0f32;
+        for s in block {
+            let a = s.abs();
+            if a > peak {
+                peak = a;
+            }
+            sum_sq += s * s;
+        }
+        let rms = (sum_sq / block.len() as f32).sqrt();
+
+        // Windowed FFT.
+        let mut buffer: Vec<Complex32> = block
+            .iter()
+            .zip(&self.window)
+            .map(|(s, w)| Complex32::new(s * w, 0.0))
+            .collect();
+        self.fft.process(&mut buffer);
+
+        let half = WINDOW / 2;
+        let scale = 2.0 / WINDOW as f32;
+        let magnitude: Vec<f32> = buffer[..half].iter().map(|c| c.norm() * scale).collect();
+
+        // Half-wave rectified spectral flux (summed over bins; a broadband
+        // onset produces a much larger value than a pure low tone).
+        let mut flux = 0.0f32;
+        for (m, p) in magnitude.iter().zip(&self.prev_magnitude) {
+            let d = m - p;
+            if d > 0.0 {
+                flux += d;
+            }
+        }
+        self.prev_magnitude[..half].copy_from_slice(&magnitude);
+
+        // Adaptive threshold from recent flux.
+        let history = &self.flux_history;
+        let (mean, std) = if history.is_empty() {
+            (0.0, 0.0)
+        } else {
+            let n = history.len() as f32;
+            let mean = history.iter().sum::<f32>() / n;
+            let var = history.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / n;
+            (mean, var.sqrt())
+        };
+        let threshold = mean + self.config.threshold_sigma * std;
+
+        if self.flux_history.len() >= self.config.history_len {
+            self.flux_history.remove(0);
+        }
+        self.flux_history.push(flux);
+
+        let interval_ok = self
+            .last_beat_sample
+            .map(|t| self.samples_processed.saturating_sub(t) >= self.min_beat_samples)
+            .unwrap_or(true);
+        // `threshold > 0` also skips the first hop, when there is no flux
+        // history yet and the "adaptive" threshold is still zero.
+        let candidate = threshold > 0.0
+            && flux > threshold.max(self.config.flux_floor)
+            && rms > self.config.rms_floor
+            && interval_ok;
+
+        let strength = if threshold > 0.0 {
+            flux / threshold
+        } else {
+            0.0
+        };
+        if candidate {
+            self.last_beat_sample = Some(self.samples_processed);
+        }
+
+        // Log bands as a 0..1 energy.
+        let mut bands = [0.0f32; NUM_BANDS];
+        for (band, (b0, b1)) in self.band_bins.iter().enumerate() {
+            let peak = magnitude[*b0..*b1].iter().fold(0.0f32, |a, b| a.max(*b));
+            bands[band] = (peak * 2.0).min(1.0).sqrt();
+        }
+
+        self.seq = self.seq.wrapping_add(1);
+        let frame = BeatFrame {
+            seq: self.seq,
+            t_ms: (self.samples_processed * 1_000 / self.sample_rate as u64) as u32,
+            beat: candidate,
+            beat_strength: strength,
+            rms: rms.min(1.0),
+            peak: peak.min(1.0),
+            flux,
+            bands,
+        };
+        self.samples_processed += HOP as u64;
+        frame
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sine(sample_rate: u32, hz: f32, seconds: f32, amp: f32) -> Vec<f32> {
+        let n = (sample_rate as f32 * seconds) as usize;
+        (0..n)
+            .map(|i| amp * (std::f32::consts::TAU * hz * i as f32 / sample_rate as f32).sin())
+            .collect()
+    }
+
+    /// A kick drum every 250 ms should produce beats at roughly 4 Hz.
+    #[test]
+    fn detects_periodic_kicks() {
+        let sr = 48_000;
+        let mut analyzer = Analyzer::new(sr, AnalyzerConfig::default());
+        let mut beats = Vec::new();
+
+        for step in 0..4 * 20 {
+            // 20 x 250 ms
+            let mut chunk = vec![0.0f32; (sr / 20) as usize];
+            if step % 5 == 0 {
+                // 50 Hz decaying thump for one 50 ms chunk
+                for (i, s) in chunk.iter_mut().take((sr / 20) as usize).enumerate() {
+                    let t = i as f32 / sr as f32;
+                    *s = (std::f32::consts::TAU * 55.0 * t).sin() * (-t * 40.0).exp() * 0.9;
+                }
+            }
+            for frame in analyzer.push(&chunk) {
+                if frame.beat {
+                    beats.push(frame.t_ms);
+                }
+            }
+        }
+        // 4 s at 4 kicks/s -> 16 kicks, allow a little tolerance.
+        assert!(beats.len() >= 10, "beats: {beats:?}");
+    }
+
+    #[test]
+    fn silence_never_marks_beats() {
+        let mut analyzer = Analyzer::new(48_000, AnalyzerConfig::default());
+        let quiet = vec![0.0f32; 48_000];
+        let beats = analyzer.push(&quiet).into_iter().filter(|f| f.beat).count();
+        assert_eq!(beats, 0);
+    }
+
+    #[test]
+    fn bands_see_a_high_sine() {
+        let mut analyzer = Analyzer::new(48_000, AnalyzerConfig::default());
+        let tone = sine(48_000, 8_000.0, 0.5, 0.5);
+        let frames = analyzer.push(&tone);
+        let last = frames.last().expect("frames");
+        let low: f32 = last.bands[..2].iter().sum();
+        let high: f32 = last.bands[6..].iter().sum();
+        assert!(high > low, "bands: {:?}", last.bands);
+    }
+}

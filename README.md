@@ -1,0 +1,156 @@
+# runway-music
+
+A native UE4SS C++ mod for Neodash that reacts to **system audio**. The DLL contains
+a Rust audio engine (WASAPI loopback capture, FFT, spectral-flux onset detection)
+and a small C++ bridge that runs on the game thread, writes
+`effectsController_C.beatValue`, and fires `onSoftBeat()` / `onHardBeat()`. Every
+decor light, the dome and the car react to whatever is playing on your machine —
+other apps, a browser, a media player — in real time. No game files are modified.
+
+There is no separate process and no inter-process transport: the audio engine
+runs inside the mod DLL and the bridge reads its latest frame directly.
+
+## Architecture
+
+```text
+┌──────────────────────────────────────────────────────────┐
+│ RunwayMusic.dll  (UE4SS C++ mod, Mods\RunwayMusic)       │
+│                                                          │
+│  Rust: WASAPI loopback → FFT → onset / bands             │
+│        └─ lock-free latest frame (beat, strength, rms,   │
+│            peak, 8 bands)                                │
+│                     │                                    │
+│  C++ bridge: FindFirstOf("effectsController_C")          │
+│        ├─ write beatValue (decays each game tick)        │
+│        └─ invoke onSoftBeat() / onHardBeat()             │
+└───────────────────────────┬──────────────────────────────┘
+                            │ runs inside the actor tick
+                            ▼
+              effectsController_C  (game tick)
+                decor materials 'beat' scalar, dome flash,
+                car pulse, hardBeat materials, visualizer bars
+```
+
+The audio engine starts when UE4SS loads the mod and stops on uninstall. The
+bridge resolves the reactor lazily and retries until the level has spawned it.
+
+## Building
+
+Requirements: Rust (stable, `x86_64-pc-windows-msvc`), the MSVC C++ toolchain, and
+the pinned UE4SS v3.0.1 SDK. First-time SDK setup (header dump + `UE4SS.lib`):
+
+```powershell
+pwsh -File tools\prepare-ue4ss-headers.ps1
+pwsh -File tools\build-ue4ss-sdk.ps1
+```
+
+Build the mod DLL:
+
+```powershell
+cargo build --release --features ue4ss
+# -> target\release\runway_music.dll
+```
+
+Without `--features ue4ss` no C++ bridge is linked, so the DLL has no
+`start_mod` entry point; that build is only useful for the developer harness
+`runway-music-cli.exe` (see below).
+
+## Installing
+
+Automated (builds, stages `artifacts\RunwayMusic`, copies into the game, enables it):
+
+```powershell
+pwsh -File scripts\pack.ps1 -Install
+```
+
+Manual:
+
+1. Copy `target\release\runway_music.dll` to
+   `<Neodash>\Runway\Binaries\Win64\Mods\RunwayMusic\dlls\main.dll`
+   (UE4SS loads C++ mods from `dlls\main.dll`; the file name matters).
+2. Create an empty file `<Neodash>\Runway\Binaries\Win64\Mods\RunwayMusic\enabled.txt`.
+3. Add `RunwayMusic : 1` to `<Neodash>\Runway\Binaries\Win64\Mods\mods.txt`.
+4. Launch Neodash. No separate program needs to run.
+
+`scripts\pack.ps1` without `-Install` only builds and stages
+`artifacts\RunwayMusic` (`dlls\main.dll`, `enabled.txt`, `INSTALL.txt`). With
+`-Install` it also backs up `mods.txt` to `mods.txt.bak` once and edits it in
+place, preserving existing lines and line endings.
+
+## Checking that it works
+
+* `UE4SS.log` in `Runway\Binaries\Win64\` shows
+  `[RunwayMusic] audio engine start rc=0`, then `actor tick hook registered`,
+  then `reactor resolved (effectsController_C)` once the level is up. A schema
+  problem instead logs `effectsController_C.beatValue was not found`.
+* `Mods\mods.txt` contains `RunwayMusic : 1`, and `Mods\RunwayMusic\` contains
+  `dlls\main.dll` and `enabled.txt`.
+* In game, decor lights pulse with the music; the dome flashes and the car pulses.
+* The bridge logs a status line roughly every 15 seconds (beat/write counters).
+
+Optional sanity check of the audio engine without the game:
+
+```powershell
+cargo build --release
+.\target\release\runway-music-cli.exe --list      # default render device
+.\target\release\runway-music-cli.exe --self-test # capture + detector smoke test
+.\target\release\runway-music-cli.exe             # print beats and level bars
+```
+
+The harness has no game coupling; it only validates the capture/detector half.
+
+## Two modes: system audio or in-game music
+
+The mod owns `effectsController_C.beatValue`, so only one audio source may drive
+the lights. Press **F9** at any time to switch:
+
+| Mode | What happens |
+| --- | --- |
+| **System audio** (default) | WASAPI loopback drives the lights. `radio_C`'s music is muted and its onset/loudness gates are pushed out of reach, so the in-game soundtrack cannot fire beats. |
+| **In-game music** | The mod stops touching `beatValue`; `radio_C` and its precomputed curves behave exactly like vanilla, and the music volume/gates are restored. |
+
+The choice is re-asserted a few times per second while system mode is active,
+because every new song re-reads its thresholds from `musicDataTable` and `FadeIn`
+resets the component volume. The mute/disable is purely runtime state: no asset,
+DataTable or save file is modified, and switching back restores the original
+volume and thresholds.
+
+Both modes are announced in `UE4SS.log`:
+
+```
+[RunwayMusic] mode: system audio (in-game music muted)
+[RunwayMusic] mode: in-game music
+```
+
+## Troubleshooting
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| Mod not loaded | Wrong `mods.txt` line, wrong folder layout, or missing `enabled.txt` | `RunwayMusic : 1` in `Mods\mods.txt`; DLL at `Mods\RunwayMusic\dlls\main.dll`; empty `Mods\RunwayMusic\enabled.txt`; check `UE4SS.log` |
+| No beats | Loopback follows the default output device; nothing playing, or muted | Play audio through the default render device; check the Windows volume mixer; `runway-music --list` shows the device in use |
+| Lights constant / never decay | The game's own music is also writing `beatValue` | Press F9 to switch to **system audio** mode, which mutes in-game music and disables its beat gates |
+| Actor never found | Level not loaded yet, or on a menu map | Wait until gameplay loads; the bridge retries and logs `reactor resolved` |
+| DLL fails to load / mismatch | Not x64, or built against a different UE4SS SDK than the game's v3.0.1 | Rebuild with `--features ue4ss` for `x86_64-pc-windows-msvc` using the pinned SDK in `SDK\RE-UE4SS` |
+
+## Development
+
+```powershell
+pwsh -File tools\bootstrap-sdk.ps1   # once per machine: pinned RE-UE4SS + headers + UE4SS.lib
+pwsh -File scripts\verify.ps1        # fmt + clippy + tests + release + native mod build
+```
+
+`verify.ps1` is the same gate CI runs; add `-SkipNative` when you only touched Rust.
+`.github/workflows/ci.yml` has two jobs on `windows-latest`: a fast `rust` job
+(format, clippy with `-D warnings`, tests, release build) and a `native` job that
+bootstraps the SDK, builds `--features ue4ss`, asserts the `start_mod` /
+`uninstall_mod` exports, and uploads `artifacts/RunwayMusic` as a workflow artifact.
+
+`SDK/`, `build/`, `target/` and `artifacts/` are generated and ignored by git;
+`tools/bootstrap-sdk.ps1` recreates the first two from the pinned public commits.
+
+## Where the game logic lives
+
+The reverse-engineering notes — assets, `radio_C` beat pipeline,
+`effectsController_C` state, material parameters and the hook surface — are in
+[`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+

@@ -1,0 +1,24 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# SDK + generated build inputs (recreated by tools/bootstrap-sdk.ps1)
+/SDK/
+/build/
+
+# Local packaging output (recreated by scripts/pack.ps1)
+/artifacts/
+
+# Editor / OS
+.idea/
+*.user
+Thumbs.db
+.DS_Store
+
+# Logs and crash dumps
+*.log
+/crash-*.dmp
+
+# Local game/test scratch
+/.scratch/
