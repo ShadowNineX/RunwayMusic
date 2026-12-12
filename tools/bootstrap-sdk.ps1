@@ -54,14 +54,20 @@ if ($LASTEXITCODE -ne 0) { throw 'git fetch of the pinned commit failed.' }
 if ($LASTEXITCODE -ne 0) { throw 'git checkout of the pinned commit failed.' }
 
 Write-Step 'Updating submodules (HTTPS rewrite for SSH URLs)'
-# RE-UE4SS declares its submodules with git@github.com: URLs; CI has no SSH keys.
-# The rewrite must live in the clone's config so the submodule child processes
-# inherit it (`git -c` is not propagated to `git submodule` children).
-& git -C $ue4ssRoot config url."https://github.com/".insteadOf "git@github.com:"
-& git -C $ue4ssRoot config --add url."https://github.com/".insteadOf "ssh://git@github.com/"
-if ($LASTEXITCODE -ne 0) { throw 'could not configure the HTTPS rewrite.' }
-& git -C $ue4ssRoot submodule update --init --recursive --depth 1
-if ($LASTEXITCODE -ne 0) { throw 'submodule update failed.' }
+# RE-UE4SS declares its submodules with git@github.com: URLs and CI has no SSH
+# keys. Environment-scoped git config is inherited by every child git process,
+# including the `git clone` processes `git submodule` spawns, which is why the
+# rewrite cannot live in `.git/config` alone.
+$env:GIT_CONFIG_COUNT = '1'
+$env:GIT_CONFIG_KEY_0 = 'url.https://github.com/.insteadOf'
+$env:GIT_CONFIG_VALUE_0 = 'git@github.com:'
+try {
+    & git -C $ue4ssRoot submodule update --init --recursive --depth 1
+    if ($LASTEXITCODE -ne 0) { throw 'submodule update failed.' }
+}
+finally {
+    Remove-Item Env:GIT_CONFIG_COUNT, Env:GIT_CONFIG_KEY_0, Env:GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
+}
 
 Write-Step 'Preparing pinned third-party headers'
 & (Join-Path $PSScriptRoot 'prepare-ue4ss-headers.ps1')
@@ -75,4 +81,5 @@ Write-Step 'SDK ready'
 Write-Host "    source: $ue4ssRoot"
 Write-Host "    headers: $(Join-Path $repoRoot 'build\ue4ss-headers')"
 Write-Host "    import lib: $(Join-Path $repoRoot 'build\ue4ss-v3.0.1\Output\Game__Shipping__Win64\bin\UE4SS.lib')"
+
 
