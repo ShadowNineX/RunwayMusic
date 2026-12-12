@@ -14,9 +14,9 @@ use rustfft::{num_complex::Complex32, Fft, FftPlanner};
 use crate::frame::{BeatFrame, NUM_BANDS};
 
 /// FFT window size (~23 ms at 44.1 kHz).
-pub const WINDOW: usize = 1024;
+pub const WINDOW: usize = 2048;
 /// Hop size (~11.6 ms at 44.1 kHz).
-pub const HOP: usize = 512;
+pub const HOP: usize = 256;
 
 /// Tunables exposed to the CLI / future config.
 #[derive(Clone, Debug)]
@@ -35,18 +35,31 @@ pub struct AnalyzerConfig {
     pub band_low_hz: f32,
     /// Highest band edge in Hz.
     pub band_high_hz: f32,
+    /// Loudness analysis window, matching LoudnessNRT's MinimumFrequency.
+    pub loudness_low_hz: f32,
+    /// Loudness analysis window, matching LoudnessNRT's MaximumFrequency (8000 in
+    /// the shipped NRT_loudness asset).
+    pub loudness_high_hz: f32,
+    /// LoudnessNRT noise floor (dBFS) used to normalise loudness to 0..1.
+    pub noise_floor_db: f32,
+    /// Normalised loudness gate for a beat (0..1).
+    pub loudness_gate: f32,
 }
 
 impl Default for AnalyzerConfig {
     fn default() -> Self {
         Self {
-            min_beat_interval: std::time::Duration::from_millis(100),
-            threshold_sigma: 1.35,
-            flux_floor: 0.010,
-            rms_floor: 0.003,
+            min_beat_interval: std::time::Duration::from_millis(160),
+            threshold_sigma: 1.75,
+            flux_floor: 0.018,
+            rms_floor: 0.005,
             history_len: 43,
             band_low_hz: 35.0,
             band_high_hz: 16_000.0,
+            loudness_low_hz: 20.0,
+            loudness_high_hz: 8_000.0,
+            noise_floor_db: -60.0,
+            loudness_gate: 0.035,
         }
     }
 }
@@ -88,6 +101,21 @@ impl AnalyzerConfig {
         {
             config.history_len = value;
         }
+        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_BAND_LOW_HZ")
+            .filter(|value| (10.0..=2_000.0).contains(value))
+        {
+            config.band_low_hz = value;
+        }
+        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_BAND_HIGH_HZ")
+            .filter(|value| (500.0..=20_000.0).contains(value))
+        {
+            config.band_high_hz = value;
+        }
+        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_LOUDNESS_GATE")
+            .filter(|value| (0.0..=1.0).contains(value))
+        {
+            config.loudness_gate = value;
+        }
 
         config
     }
@@ -106,6 +134,7 @@ pub struct Analyzer {
     prev_magnitude: Vec<f32>,
     flux_history: Vec<f32>,
     band_bins: [(usize, usize); NUM_BANDS],
+    loud_bins: (usize, usize),
     config: AnalyzerConfig,
     /// Sample position of the last accepted beat, in stream time.
     last_beat_sample: Option<u64>,
@@ -130,6 +159,9 @@ impl Analyzer {
             .collect();
 
         let bin_hz = sample_rate as f32 / WINDOW as f32;
+        let loud_lo = ((config.loudness_low_hz / bin_hz).round() as usize).clamp(1, WINDOW / 2 - 1);
+        let loud_hi =
+            ((config.loudness_high_hz / bin_hz).round() as usize).clamp(loud_lo + 1, WINDOW / 2);
         let mut band_bins = [(0usize, 0usize); NUM_BANDS];
         for (band, slot) in band_bins.iter_mut().enumerate() {
             let t0 = band as f32 / NUM_BANDS as f32;
@@ -149,6 +181,7 @@ impl Analyzer {
             prev_magnitude: vec![0.0; WINDOW / 2],
             flux_history: Vec::with_capacity(config.history_len),
             band_bins,
+            loud_bins: (loud_lo, loud_hi),
             min_beat_samples: (config.min_beat_interval.as_secs_f64() * sample_rate as f64).round()
                 as u64,
             config,
@@ -200,6 +233,15 @@ impl Analyzer {
         let scale = 2.0 / WINDOW as f32;
         let magnitude: Vec<f32> = buffer[..half].iter().map(|c| c.norm() * scale).collect();
 
+        // Band-limited loudness, mirroring LoudnessNRT on `NRT_loudness`
+        // (MinimumFrequency 20 Hz, MaximumFrequency 8000 Hz, noise floor -60 dB).
+        let (loud_lo, loud_hi) = self.loud_bins;
+        let band_energy: f32 = magnitude[loud_lo..loud_hi].iter().map(|m| m * m).sum();
+        let loudness_db = 20.0 * band_energy.sqrt().max(1.0e-9).log10();
+        let loudness = ((loudness_db - self.config.noise_floor_db) / -self.config.noise_floor_db)
+            .clamp(0.0, 1.0);
+        let _ = loudness;
+
         // Half-wave rectified spectral flux (summed over bins; a broadband
         // onset produces a much larger value than a pure low tone).
         let mut flux = 0.0f32;
@@ -237,6 +279,7 @@ impl Analyzer {
         let candidate = threshold > 0.0
             && flux > threshold.max(self.config.flux_floor)
             && rms > self.config.rms_floor
+            && loudness >= self.config.loudness_gate
             && interval_ok;
 
         let strength = if threshold > 0.0 {

@@ -56,11 +56,11 @@ namespace
 // without rebuilding. `RUNWAY_MUSIC_*` variables are listed in the README.
 struct Tuning
 {
-    float decay_tau = 0.20f;  // seconds; impulse half-life feel
-    float hard_ratio = 1.45f; // beat_strength needed for onHardBeat
+    float decay_tau = 0.35f;  // seconds; impulse half-life feel (matches the game timeline)
+    float hard_ratio = 1.60f; // beat_strength needed for onHardBeat
     float band_gain = 1.25f;  // visualizer amplitude scaling
-    float level_gain = 1.15f; // loudness floor scaling
-    float hard_min_interval_ms = 700.0f; // guaranteed hard-beat cadence
+    float level_gain = 0.0f;  // continuous floor; 0 = game-like (beatValue only)
+    float hard_min_interval_ms = 900.0f; // guaranteed hard-beat cadence
 };
 
 auto tuning() -> const Tuning&
@@ -76,12 +76,12 @@ auto tuning() -> const Tuning&
             const float parsed = std::strtof(raw, nullptr);
             return (parsed >= low && parsed <= high) ? parsed : fallback;
         };
-        const float tau_ms = read("RUNWAY_MUSIC_TAU_MS", 200.0f, 40.0f, 2000.0f);
+        const float tau_ms = read("RUNWAY_MUSIC_TAU_MS", 350.0f, 40.0f, 2000.0f);
         out.decay_tau = tau_ms / 1000.0f;
-        out.hard_ratio = read("RUNWAY_MUSIC_HARD_RATIO", 1.45f, 0.5f, 10.0f);
-        out.hard_min_interval_ms = read("RUNWAY_MUSIC_HARD_MIN_MS", 700.0f, 100.0f, 5000.0f);
+        out.hard_ratio = read("RUNWAY_MUSIC_HARD_RATIO", 1.60f, 0.5f, 10.0f);
+        out.hard_min_interval_ms = read("RUNWAY_MUSIC_HARD_MIN_MS", 900.0f, 100.0f, 5000.0f);
         out.band_gain = read("RUNWAY_MUSIC_BAND_GAIN", 1.25f, 0.1f, 6.0f);
-        out.level_gain = read("RUNWAY_MUSIC_LEVEL_GAIN", 1.15f, 0.1f, 6.0f);
+        out.level_gain = read("RUNWAY_MUSIC_LEVEL_GAIN", 0.0f, 0.0f, 6.0f);
         return out;
     }();
     return value;
@@ -419,24 +419,26 @@ auto write_display_bands(Unreal::UObject* reactor) -> void
         return;
     }
 
-    auto* display =
-        reactor->GetValuePtrByPropertyNameInChain<Unreal::TArray<float>>(L"targetFrequencyDisplay");
-    if (!display)
+    for (const wchar_t* name : {L"targetFrequencyDisplay", L"currentFrequencyDisplay"})
     {
-        return;
-    }
+        auto* display = reactor->GetValuePtrByPropertyNameInChain<Unreal::TArray<float>>(name);
+        if (!display)
+        {
+            continue;
+        }
 
-    const auto count = display->Num();
-    auto* data = display->GetData();
-    if (count <= 0 || !data)
-    {
-        return;
-    }
+        const auto count = display->Num();
+        auto* data = display->GetData();
+        if (count <= 0 || !data)
+        {
+            continue;
+        }
 
-    for (int index = 0; index < count; ++index)
-    {
-        const float band = g.last_frame.bands[std::min<int>(index, 7)];
-        data[index] = std::clamp(band * tuning().band_gain, 0.0f, 1.0f);
+        for (int index = 0; index < count; ++index)
+        {
+            const float band = g.last_frame.bands[std::min<int>(index, 7)];
+            data[index] = std::clamp(band * tuning().band_gain, 0.0f, 1.0f);
+        }
     }
 }
 
@@ -628,8 +630,10 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
     {
         value = kMaxValue;
     }
-    else if (polled == 1)
+    else if (polled == 1 && tuning().level_gain > 0.0f)
     {
+        // Optional continuous floor (off by default): the shipped game only
+        // writes beatValue on beats, so any floor makes the decor look busier.
         const float loudness = std::max(frame.rms, frame.peak * 0.4f);
         const float level =
             std::clamp(std::pow(loudness, 0.6f) * tuning().level_gain, 0.0f, 1.0f);
@@ -874,7 +878,8 @@ public:
             log(STR("[RunwayMusic] audio capture failed to start; staying on in-game music\n"));
             log_string(L"[RunwayMusic] capture error: " + audio_error_string() + L"\n");
         }
-        Output::send(STR("[RunwayMusic] v{} started (capture rc={})\n"), ModVersion, result);
+        Output::send(STR("[RunwayMusic] v{} started (capture rc={}, source={})\n"), ModVersion, result,
+                     runway_music_capture_mode());
     }
 
     auto on_unreal_init() -> void override
@@ -971,6 +976,10 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
         RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
     }
 }
+
+
+
+
 
 
 

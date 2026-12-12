@@ -16,7 +16,7 @@ runs inside the mod DLL and the bridge reads its latest frame directly.
 ┌──────────────────────────────────────────────────────────┐
 │ RunwayMusic.dll  (UE4SS C++ mod, Mods\RunwayMusic)       │
 │                                                          │
-│  Rust: WASAPI loopback → FFT → onset / bands             │
+│  Rust: WASAPI loopback (game excluded) → FFT → bands     │
 │        └─ lock-free latest frame (beat, strength, rms,   │
 │            peak, 8 bands)                                │
 │                     │                                    │
@@ -207,26 +207,52 @@ Steam so the game inherits them) and relaunch:
 
 | Variable | Default | Range | Effect |
 | --- | --- | --- | --- |
-| `RUNWAY_MUSIC_MIN_INTERVAL_MS` | `100` | 20–1000 | Minimum spacing between beats (the game uses 100–500 ms per song) |
-| `RUNWAY_MUSIC_SIGMA` | `1.35` | 0.5–5 | Adaptive threshold multiplier; lower = more beats |
-| `RUNWAY_MUSIC_FLUX_FLOOR` | `0.010` | 0.0005–0.2 | Absolute onset floor; lower = quieter hits count |
-| `RUNWAY_MUSIC_RMS_FLOOR` | `0.003` | 0.0002–0.2 | Loudness gate; lower = reacts to quiet passages |
-| `RUNWAY_MUSIC_HISTORY` | `43` | 8–200 | Hops of flux history behind the adaptive threshold |
-| `RUNWAY_MUSIC_TAU_MS` | `200` | 40–2000 | `beatValue` decay time; higher = slower glow falloff |
-| `RUNWAY_MUSIC_HARD_RATIO` | `1.45` | 0.5–10 | Beat strength needed for `onHardBeat` (dome/car/boss/hardBeat mats); lower = more hard pulses |
-| `RUNWAY_MUSIC_BAND_GAIN` | `1.25` | 0.1–6 | Visualizer bar amplitude scaling |
-| RUNWAY_MUSIC_LEVEL_GAIN | `1.15` | 0.1–6 | Loudness floor scaling of eatValue |
-| `RUNWAY_MUSIC_HARD_MIN_MS` | `700` | 100–5000 | Guarantees a hard beat at least this often while music is playing, so the eye boss/dome/car never go quiet |
+| `RUNWAY_MUSIC_EXCLUDE_SELF` | `1` | 0/1 | Capture system audio **excluding this game** (process loopback). `0` captures the device mix, game audio included |
+| `RUNWAY_MUSIC_MIN_INTERVAL_MS` | `160` | 20-1000 | Minimum spacing between beats (the game uses 100-500 ms per song) |
+| `RUNWAY_MUSIC_SIGMA` | `1.75` | 0.5-5 | Adaptive threshold multiplier; lower = more beats |
+| `RUNWAY_MUSIC_FLUX_FLOOR` | `0.018` | 0.0005-0.2 | Absolute onset floor; lower = quieter hits count |
+| `RUNWAY_MUSIC_RMS_FLOOR` | `0.005` | 0.0002-0.2 | Loudness gate; lower = reacts to quiet passages |
+| `RUNWAY_MUSIC_HISTORY` | `43` | 8-200 | Hops of flux history behind the adaptive threshold |
+| `RUNWAY_MUSIC_TAU_MS` | `350` | 40-2000 | `beatValue` decay time; higher = slower glow falloff |
+| `RUNWAY_MUSIC_HARD_RATIO` | `1.60` | 0.5-10 | Beat strength needed for `onHardBeat` (dome/car/boss/hardBeat mats); lower = more hard pulses |
+| `RUNWAY_MUSIC_HARD_MIN_MS` | `900` | 100-5000 | Guarantees a hard beat at least this often while music is playing |
+| `RUNWAY_MUSIC_BAND_GAIN` | `1.25` | 0.1-6 | Visualizer bar amplitude scaling |
+| `RUNWAY_MUSIC_LEVEL_GAIN` | `0` | 0-6 | Continuous brightness floor; `0` matches the game (lights move only on beats) |
 
-Defaults approximate the shipped `musicParameters` rows: ~100 ms minimum onset
-interval, a threshold a little above the local mean, and a hard/soft split so the
-dome and car only fire on stronger hits while the decor pulses on every beat.
+Defaults approximate the shipped `musicParameters` rows: ~160 ms minimum onset
+interval, a threshold well above the local mean, one pulse per beat with a
+timeline-like 350 ms decay, and a hard/soft split so the dome, car and eye boss
+only fire on stronger hits. If the decor still looks busier than in-game music,
+raise `RUNWAY_MUSIC_SIGMA`, `RUNWAY_MUSIC_MIN_INTERVAL_MS` and
+`RUNWAY_MUSIC_HARD_RATIO`; to make it busier, lower them.
+## Analyzer mapping
 
+The Rust analyser mirrors the shipped `UAudioSynesthesia` NRT settings where they
+are observable in the cooked assets:
+
+| Game (`NRT_*` assets) | Value | Rust side |
+| --- | --- | --- |
+| ConstantQ / Loudness `AnalysisPeriod` | 10 ms (engine default) | FFT window 2048, hop 256 (~5.3 ms at 48 kHz, ~2× overlap) |
+| `OnsetNRT.GranularityInSeconds` | `0.005` | hop of 256 samples |
+| `LoudnessNRT.MaximumFrequency` | `8000` Hz | loudness is computed from the 20–8000 Hz bins |
+| `LoudnessNRT` noise floor / curve | −60 dB, curve C | loudness normalised from dBFS over a −60 dB floor (curve C approximated) |
+| `bDownmixToMono` | `true` (ConstantQ + Onset) | capture is downmixed to mono before the FFT |
+| Display bands | 8 (`numberOfDisplayFrequencies`, `amplitude0..7`) | 8 log-spaced bands, env-tunable |
+
+`RUNWAY_MUSIC_BAND_LOW_HZ` / `RUNWAY_MUSIC_BAND_HIGH_HZ` change the visualizer band
+edges, and `RUNWAY_MUSIC_LOUDNESS_GATE` sets the normalised loudness a beat needs.
+The ConstantQ band count lives in engine defaults (not serialised in the asset), so
+the eight display bands are an approximation of the game's stride over its
+Constant-Q bins rather than a bit-exact copy.
 ## Where the game logic lives
 
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
+
+
+
 
 
 

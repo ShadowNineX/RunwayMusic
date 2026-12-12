@@ -232,7 +232,10 @@ fn self_test() -> Result<(), Box<dyn Error>> {
 
     engine::runway_music_stop();
     println!("runway_music_stop done");
-    println!("self-test: polls={polls} fresh={fresh} beats={beats} last={last:?}");
+    println!(
+        "self-test: polls={polls} fresh={fresh} beats={beats} source={} last={last:?}",
+        engine::runway_music_capture_mode()
+    );
     if fresh == 0 {
         return Err("self-test: no frames published by the capture thread".into());
     }

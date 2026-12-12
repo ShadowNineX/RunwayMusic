@@ -91,6 +91,7 @@ static BEAT_COUNT: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static SAMPLE_RATE: AtomicU32 = AtomicU32::new(0);
 static CHANNELS: AtomicU32 = AtomicU32::new(0);
+static CAPTURE_MODE: AtomicU32 = AtomicU32::new(0);
 
 static WORKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
 static LAST_ERROR: Mutex<Option<String>> = Mutex::new(None);
@@ -326,6 +327,13 @@ pub unsafe extern "C" fn runway_music_last_error(buf: *mut u8, cap: usize) -> us
     len
 }
 
+/// Which source the engine captures: 0 unknown, 1 device mix, 2 system audio
+/// excluding this game's process tree.
+#[no_mangle]
+pub extern "C" fn runway_music_capture_mode() -> u32 {
+    CAPTURE_MODE.load(Ordering::Acquire)
+}
+
 /// Version probe, kept for ABI compatibility checks.
 #[no_mangle]
 pub extern "C" fn runway_music_abi_version() -> u32 {
@@ -362,6 +370,7 @@ fn worker_main(init_tx: Sender<Result<(), String>>) {
 
     SAMPLE_RATE.store(capture.sample_rate(), Ordering::Release);
     CHANNELS.store(u32::from(capture.channels()), Ordering::Release);
+    CAPTURE_MODE.store(capture.mode() as u32, Ordering::Release);
 
     let mut analyzer = Analyzer::new(capture.sample_rate(), AnalyzerConfig::from_env());
 

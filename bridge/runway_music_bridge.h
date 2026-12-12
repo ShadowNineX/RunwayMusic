@@ -29,6 +29,8 @@ int32_t runway_music_poll(RunwayFrame* out);
 /// Writes UTF-8 bytes (no NUL) into uf, returns bytes written.
 size_t runway_music_last_error(uint8_t* buf, size_t cap);
 uint32_t runway_music_abi_version(void);
+/// 0 unknown, 1 device mix, 2 system audio excluding this game.
+uint32_t runway_music_capture_mode(void);
 
 // Implemented by C++ (bridge/main.cpp), called from Rust's start_mod/uninstall_mod.
 void* rm_bridge_start(void);
@@ -37,6 +39,7 @@ void rm_bridge_uninstall(void* mod);
 #ifdef __cplusplus
 }
 #endif
+
 
 
 

@@ -13,7 +13,7 @@ use std::error::Error;
 
 use wasapi::{
     deinitialize, initialize_mta, AudioCaptureClient, AudioClient, DeviceEnumerator, Direction,
-    Handle, SampleType, StreamMode, WasapiError,
+    Handle, SampleType, StreamMode, WasapiError, WaveFormat,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -44,8 +44,18 @@ impl SampleFormat {
     }
 }
 
+/// Where the captured audio comes from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// Everything the default render device plays, including this game.
+    Device = 1,
+    /// Everything except this process tree (Windows process loopback).
+    ExcludeSelf = 2,
+}
+
 /// A live loopback capture stream on the default render device.
 pub struct LoopbackCapture {
+    mode: CaptureMode,
     /// Kept alive for the lifetime of the stream (owns the COM client state).
     client: AudioClient,
     capture: AudioCaptureClient,
@@ -63,11 +73,31 @@ pub struct LoopbackCapture {
 }
 
 impl LoopbackCapture {
-    /// Open loopback capture on the current default render device.
+    /// Open capture for the configured source.
+    ///
+    /// By default this is a Windows *process* loopback that excludes this process
+    /// tree, so the game's own soundtrack and SFX never feed the analyser. Set
+    /// `RUNWAY_MUSIC_EXCLUDE_SELF=0` to capture the device mix instead. If
+    /// process loopback is unavailable (Windows 10 before 2004), this falls back
+    /// to the device mix automatically.
     ///
     /// The caller owns the COM apartment (see [ComApartment]); this function
     /// does not initialize or deinitialize COM itself.
     pub fn new() -> Result<Self> {
+        if env_flag("RUNWAY_MUSIC_EXCLUDE_SELF", true) {
+            match Self::new_excluding_self() {
+                Ok(capture) => return Ok(capture),
+                Err(err) => eprintln!(
+                    "[runway-music] process loopback unavailable ({err}); using device loopback"
+                ),
+            }
+        }
+
+        Self::new_device()
+    }
+
+    /// Capture everything the default render device plays, including this game.
+    fn new_device() -> Result<Self> {
         let enumerator = DeviceEnumerator::new()?;
         let device = enumerator.get_default_device(Direction::Render)?;
         let mut client = device.get_iaudioclient()?;
@@ -86,6 +116,38 @@ impl LoopbackCapture {
         let capture = client.get_audiocaptureclient()?;
         client.start_stream()?;
 
+        Self::finish(client, capture, event, &format, CaptureMode::Device)
+    }
+
+    /// Windows process loopback with `include_tree = false`, which the crate maps
+    /// to `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`: the game's own
+    /// output is excluded, every other application is captured.
+    fn new_excluding_self() -> Result<Self> {
+        let mut client = AudioClient::new_application_loopback_client(std::process::id(), false)?;
+
+        // Process loopback needs an explicit format; the virtual device accepts
+        // float32. Autoconvert lets WASAPI resample to this.
+        let format = WaveFormat::new(32, 32, SampleType::Float, 48_000, 2, None);
+        let mode = StreamMode::EventsShared {
+            autoconvert: true,
+            buffer_duration_hns: 0,
+        };
+        client.initialize_client(&format, Direction::Capture, mode, None)?;
+
+        let event = client.set_get_eventhandle()?;
+        let capture = client.get_audiocaptureclient()?;
+        client.start_stream()?;
+
+        Self::finish(client, capture, event, &format, CaptureMode::ExcludeSelf)
+    }
+
+    fn finish(
+        client: AudioClient,
+        capture: AudioCaptureClient,
+        event: Handle,
+        format: &WaveFormat,
+        mode: CaptureMode,
+    ) -> Result<Self> {
         let sample_rate = format.get_samplespersec();
         let channels = format.get_nchannels();
         let block_align = format.get_blockalign() as usize;
@@ -116,6 +178,7 @@ impl LoopbackCapture {
         let max_queued_bytes = sample_rate as usize * block_align * 2;
 
         Ok(Self {
+            mode,
             client,
             capture,
             event,
@@ -127,6 +190,11 @@ impl LoopbackCapture {
             bytes: Vec::with_capacity(block_align * 8192),
             max_queued_bytes,
         })
+    }
+
+    /// Which source this stream captures.
+    pub fn mode(&self) -> CaptureMode {
+        self.mode
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -272,6 +340,17 @@ impl Drop for ComApartment {
             // created in the apartment are dropped before this guard.
             unsafe { deinitialize() };
         }
+    }
+}
+
+/// Read a boolean environment flag (`0/false/off/no` disable it).
+fn env_flag(name: &str, default: bool) -> bool {
+    match std::env::var(name) {
+        Ok(value) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no"
+        ),
+        Err(_) => default,
     }
 }
 
