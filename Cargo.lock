@@ -86,7 +86,7 @@ dependencies = [
 
 [[package]]
 name = "runway-music"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "cc",
  "rustfft",
