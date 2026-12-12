@@ -66,6 +66,11 @@ Without `--features ue4ss` no C++ bridge is linked and the DLL has no
 `start_mod`; that build only produces the developer harness
 `runway-music-cli.exe`.
 
+`tools\bootstrap-sdk.ps1` clones the pinned RE-UE4SS tree, which includes the
+**private** `Re-UE4SS/UEPseudo` submodule. If your git setup cannot read it,
+export a token first: `$env:UE4SS_GIT_TOKEN = 'ghp_...'` (any classic PAT with
+`repo` scope).
+
 `scripts\verify.ps1` runs the same gate as CI: format, clippy, tests, release
 build, native build, export check.
 
@@ -164,14 +169,33 @@ subset (~1 pulse/s on Showdown) while the detector fires on its own cadence.
 
 ## Releases
 
-Releases are tag-driven: `pwsh -File scripts\release.ps1 -Version 0.3.6` bumps the
-version, runs the gate, commits, tags `v0.3.6`, and pushes. The `release`
-workflow builds the DLL on Windows, packages `RunwayMusic-vX.Y.Z.zip` (plus a
-SHA-256), and publishes the GitHub Release.
+Releases are built and published from a development machine. GitHub Actions
+cannot build the mod: UE4SS's `UEPseudo` submodule is a private repository, so
+hosted runners cannot clone it.
+
+```powershell
+pwsh -File scripts\publish.ps1 -Version 0.4.0
+```
+
+That command:
+
+1. bumps `Cargo.toml`, runs `scripts\verify.ps1`, commits and tags `v0.4.0`,
+2. builds the DLL and stages `artifacts\RunwayMusic`,
+3. installs it into the local game (unless `-NoDeploy`),
+4. writes `RunwayMusic-v0.4.0.zip` plus a `.sha256` file,
+5. pushes `main` and the tag, then creates the GitHub Release with both assets
+   (`gh release create`). Re-running for an existing tag replaces its assets.
+
+Use `-DryRun` to print the plan without changing anything, and `-NotesFile` to
+publish custom release notes.
+
+CI (`.github/workflows/ci.yml`) still runs formatting, clippy, tests and a
+non-native release build on every push and pull request.
 
 ## Where the game logic lives
 
 Reverse-engineering notes — assets, `radio_C` beat pipeline, `effectsController_C`
 state, material parameters, hook surface and the measured NRT settings — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
 
