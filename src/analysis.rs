@@ -59,13 +59,13 @@ impl Default for AnalyzerConfig {
             rms_floor: 0.005,
             history_len: 43,
             cqt_start_hz: 40.0,
-            cqt_bands: 96,
+            cqt_bands: 48,
             cqt_per_octave: 12.0,
             band_gain: 0.5,
             loudness_low_hz: 20.0,
             loudness_high_hz: 8_000.0,
             noise_floor_db: -60.0,
-            loudness_gate: 0.035,
+            loudness_gate: 0.55,
         }
     }
 }
@@ -151,6 +151,11 @@ pub struct Analyzer {
     flux_history: Vec<f32>,
     band_bins: [(usize, usize); NUM_BANDS],
     loud_bins: (usize, usize),
+    /// Adaptive per-band peak (dB) used to normalise like ConstantQNRT does
+    /// against the loudest content it has seen.
+    band_peak_db: [f32; NUM_BANDS],
+    /// Adaptive loudness peak (dB) for LoudnessNRT-style 0..1 normalisation.
+    loudness_peak_db: f32,
     config: AnalyzerConfig,
     /// Sample position of the last accepted beat, in stream time.
     last_beat_sample: Option<u64>,
@@ -184,9 +189,11 @@ impl Analyzer {
         // band listens to the same part of the spectrum as the game.
         let mut band_bins = [(0usize, 0usize); NUM_BANDS];
         let bands = config.cqt_bands.max(2) as usize;
-        let edges = bands.saturating_sub(1);
+        // radio_C computes `stride = (bands - 1) / 7` with integer division and
+        // then indexes `i * stride`, so mirror that exactly.
+        let stride = bands.saturating_sub(1) / (NUM_BANDS - 1);
         for (band, slot) in band_bins.iter_mut().enumerate() {
-            let cqt_index = (band * edges / (NUM_BANDS - 1)) as f32;
+            let cqt_index = (band * stride) as f32;
             let center = config.cqt_start_hz * 2.0f32.powf(cqt_index / config.cqt_per_octave);
             let half_width = center * (2.0f32.powf(1.0 / config.cqt_per_octave) - 1.0) * 0.75;
             let b0 = (((center - half_width) / bin_hz).round() as usize).clamp(1, WINDOW / 2 - 2);
@@ -203,6 +210,8 @@ impl Analyzer {
             flux_history: Vec::with_capacity(config.history_len),
             band_bins,
             loud_bins: (loud_lo, loud_hi),
+            band_peak_db: [-20.0; NUM_BANDS],
+            loudness_peak_db: -20.0,
             min_beat_samples: (config.min_beat_interval.as_secs_f64() * sample_rate as f64).round()
                 as u64,
             config,
@@ -259,9 +268,12 @@ impl Analyzer {
         let (loud_lo, loud_hi) = self.loud_bins;
         let band_energy: f32 = magnitude[loud_lo..loud_hi].iter().map(|m| m * m).sum();
         let loudness_db = 20.0 * band_energy.sqrt().max(1.0e-9).log10();
-        let loudness = ((loudness_db - self.config.noise_floor_db) / -self.config.noise_floor_db)
-            .clamp(0.0, 1.0);
-        let _ = loudness;
+        // LoudnessNRT normalises against the loudest content it has analysed,
+        // not absolute dBFS, so use an adaptive peak with a slow release.
+        self.loudness_peak_db = self.loudness_peak_db.max(loudness_db) - 0.001;
+        let floor_db = -90.0f32;
+        let span = (self.loudness_peak_db - floor_db).max(20.0);
+        let loudness = ((loudness_db - floor_db) / span).clamp(0.0, 1.0);
 
         // Half-wave rectified spectral flux (summed over bins; a broadband
         // onset produces a much larger value than a pure low tone).
@@ -317,7 +329,12 @@ impl Analyzer {
         for (band, (b0, b1)) in self.band_bins.iter().enumerate() {
             let slice = &magnitude[*b0..*b1];
             let mean = slice.iter().sum::<f32>() / slice.len() as f32;
-            bands[band] = (mean * self.config.band_gain).clamp(0.0, 1.0);
+            let db = 20.0 * mean.max(1.0e-9).log10();
+            self.band_peak_db[band] = self.band_peak_db[band].max(db) - 0.001;
+            let span = (self.band_peak_db[band] + 90.0).max(20.0);
+            let normalised = ((db + 90.0) / span).clamp(0.0, 1.0);
+            // radio_C divides each sampled Constant-Q band by 2.
+            bands[band] = normalised * self.config.band_gain;
         }
 
         self.seq = self.seq.wrapping_add(1);
@@ -388,7 +405,8 @@ mod tests {
         // samples band indices 0, 13, 27, 40, 54, 67, 81, 95; display slot 6 is
         // centred near 4305 Hz.
         let mut analyzer = Analyzer::new(48_000, AnalyzerConfig::default());
-        let tone = sine(48_000, 4_305.0, 0.5, 0.5);
+        // Slot 6 samples CQT index 36 -> 40 Hz * 2^(36/12) = 320 Hz.
+        let tone = sine(48_000, 320.0, 0.5, 0.5);
         let frames = analyzer.push(&tone);
         let last = frames.last().expect("frames");
         let peak_band = last

@@ -218,7 +218,7 @@ Steam so the game inherits them) and relaunch:
 | `RUNWAY_MUSIC_HARD_MIN_MS` | `900` | 100-5000 | Guarantees a hard beat at least this often while music is playing |
 | `RUNWAY_MUSIC_BAND_GAIN` | `1.0` | 0.1-6 | Extra visualizer gain on top of the Rust band gain |
 | `RUNWAY_MUSIC_CQT_START_HZ` | `40` | 10-2000 | First Constant-Q band centre (`StartingFrequency`) |
-| `RUNWAY_MUSIC_CQT_BANDS` | `96` | 8-96 | Total Constant-Q bands (`NumBands` clamp in the shipped settings) |
+| `RUNWAY_MUSIC_CQT_BANDS` | `48` | 8-96 | Total Constant-Q bands (`NumBands` clamp in the shipped settings) |
 | `RUNWAY_MUSIC_CQT_PER_OCTAVE` | `12` | 1-24 | Bands per octave (`NumBandsPerOctave`) |
 | `RUNWAY_MUSIC_LEVEL_GAIN` | `0` | 0-6 | Continuous brightness floor; `0` matches the game (lights move only on beats) |
 
@@ -235,7 +235,7 @@ are observable in the cooked assets:
 
 | Game (`NRT_*` assets) | Value | Rust side |
 | --- | --- | --- |
-| ConstantQ / Loudness `AnalysisPeriod` | 10 ms (engine default) | FFT window 2048, hop 256 (~5.3 ms at 48 kHz, ~2× overlap) |
+| ConstantQ / Loudness `AnalysisPeriod` | 10 ms (measured from the cooked NRT data: 30,153 frames over 301.61 s) | FFT window 2048, hop 256 (~5.3 ms at 48 kHz) |
 | `OnsetNRT.GranularityInSeconds` | `0.005` | hop of 256 samples |
 | `LoudnessNRT.MaximumFrequency` | `8000` Hz | loudness is computed from the 20–8000 Hz bins |
 | `LoudnessNRT` noise floor / curve | −60 dB, curve C | loudness normalised from dBFS over a −60 dB floor (curve C approximated) |
@@ -247,12 +247,13 @@ are observable in the cooked assets:
 same eight centres from a Constant-Q geometry (`RUNWAY_MUSIC_CQT_START_HZ`,
 `RUNWAY_MUSIC_CQT_BANDS`, `RUNWAY_MUSIC_CQT_PER_OCTAVE`) and applies the same `/2`
 gain. The exact `NumBands` is an engine default that is not serialised in the
-cooked asset, so the geometry is env-tunable and defaults to 40 Hz / 96 / 12.
+cooked asset, so the geometry is env-tunable and defaults to the measured 48 bands at 40 Hz / 12 per octave (fitted by correlating the cooked NRT spectrum with the decoded OGG).
 ## Where the game logic lives
 
 The reverse-engineering notes — assets, `radio_C` beat pipeline,
 `effectsController_C` state, material parameters and the hook surface — are in
 [`docs/neodash-music-reverse-engineering.md`](docs/neodash-music-reverse-engineering.md).
+
 
 
 
