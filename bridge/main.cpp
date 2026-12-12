@@ -409,6 +409,42 @@ auto write_display_bands(Unreal::UObject* reactor) -> void
 
 /// Post-tick on radio_C: runs after the soundtrack's own volume fade and its
 /// ConstantQ update, so muting and band-zeroing cannot be overwritten that frame.
+/// Temporary: dump what the visualizer actually receives.
+auto log_visualizer_state(Unreal::UObject* reactor) -> void
+{
+    if (!reactor)
+    {
+        return;
+    }
+
+    auto sample = [reactor](const wchar_t* name, float* out, int count) {
+        auto* array = reactor->GetValuePtrByPropertyNameInChain<Unreal::TArray<float>>(name);
+        if (!array)
+        {
+            return -1;
+        }
+        const auto total = array->Num();
+        auto* data = array->GetData();
+        for (int index = 0; index < count; ++index)
+        {
+            out[index] = (data && index < total) ? data[index] : 0.0f;
+        }
+        return total;
+    };
+
+    float target[4]{};
+    float current[4]{};
+    const int target_count = sample(L"targetFrequencyDisplay", target, 4);
+    const int current_count = sample(L"currentFrequencyDisplay", current, 4);
+
+    auto* mics = reactor->GetValuePtrByPropertyNameInChain<Unreal::TArray<float>>(L"audioVisualizerDynaMat");
+    const int mic_count = mics ? mics->Num() : -1;
+
+    Output::send(STR("[RunwayMusic] vis target[{}]={:.3f},{:.3f},{:.3f},{:.3f} current[{}]={:.3f},{:.3f},{:.3f},{:.3f} mids={}\n"),
+                 target_count, target[0], target[1], target[2], target[3],
+                 current_count, current[0], current[1], current[2], current[3],
+                 mic_count);
+}
 auto on_radio_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*) -> void
 {
     auto* radio = context.Context;
@@ -579,6 +615,18 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
     // Drive the track visualizer from the system mix instead of the muted
     // soundtrack; the radio post-hook re-applies this after the game's own write.
     write_display_bands(reactor);
+
+    {
+        static int vis_logs = 0;
+        static auto next_vis = std::chrono::steady_clock::now();
+        const auto now_vis = std::chrono::steady_clock::now();
+        if (vis_logs < 6 && now_vis >= next_vis)
+        {
+            next_vis = now_vis + std::chrono::seconds(2);
+            ++vis_logs;
+            log_visualizer_state(reactor);
+        }
+    }
 
     if (fire_beat)
     {
@@ -886,6 +934,7 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
         RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
     }
 }
+
 
 
 
