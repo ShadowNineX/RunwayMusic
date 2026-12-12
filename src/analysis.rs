@@ -40,15 +40,61 @@ pub struct AnalyzerConfig {
 impl Default for AnalyzerConfig {
     fn default() -> Self {
         Self {
-            min_beat_interval: std::time::Duration::from_millis(110),
-            threshold_sigma: 1.6,
-            flux_floor: 0.015,
-            rms_floor: 0.004,
+            min_beat_interval: std::time::Duration::from_millis(100),
+            threshold_sigma: 1.35,
+            flux_floor: 0.010,
+            rms_floor: 0.003,
             history_len: 43,
-            band_low_hz: 30.0,
+            band_low_hz: 35.0,
             band_high_hz: 16_000.0,
         }
     }
+}
+
+impl AnalyzerConfig {
+    /// Defaults with optional environment overrides, so the detector can be
+    /// tuned against real music without rebuilding:
+    ///
+    /// * `RUNWAY_MUSIC_MIN_INTERVAL_MS` (20..1000)
+    /// * `RUNWAY_MUSIC_SIGMA` (0.5..5)
+    /// * `RUNWAY_MUSIC_FLUX_FLOOR` (0.0005..0.2)
+    /// * `RUNWAY_MUSIC_RMS_FLOOR` (0.0002..0.2)
+    /// * `RUNWAY_MUSIC_HISTORY` (8..200)
+    pub fn from_env() -> Self {
+        let mut config = Self::default();
+
+        if let Some(value) = parse_env::<u64>("RUNWAY_MUSIC_MIN_INTERVAL_MS")
+            .filter(|value| (20..=1000).contains(value))
+        {
+            config.min_beat_interval = std::time::Duration::from_millis(value);
+        }
+        if let Some(value) =
+            parse_env::<f32>("RUNWAY_MUSIC_SIGMA").filter(|value| (0.5..=5.0).contains(value))
+        {
+            config.threshold_sigma = value;
+        }
+        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_FLUX_FLOOR")
+            .filter(|value| (0.0005..=0.2).contains(value))
+        {
+            config.flux_floor = value;
+        }
+        if let Some(value) = parse_env::<f32>("RUNWAY_MUSIC_RMS_FLOOR")
+            .filter(|value| (0.0002..=0.2).contains(value))
+        {
+            config.rms_floor = value;
+        }
+        if let Some(value) =
+            parse_env::<usize>("RUNWAY_MUSIC_HISTORY").filter(|value| (8..=200).contains(value))
+        {
+            config.history_len = value;
+        }
+
+        config
+    }
+}
+
+fn parse_env<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.trim().parse().ok()
 }
 
 /// Converts a stream of mono samples into [`BeatFrame`]s.

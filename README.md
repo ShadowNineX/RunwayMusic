@@ -199,6 +199,28 @@ These are deliberate trade-offs after an external code review; none blocks norma
   onsets; suppression blocks new ones, but an event queued microseconds before the switch
   can still fire once.
 
+## Tuning
+
+The detector and the reaction feel can be adjusted without rebuilding. Set the
+variables for the game process (with Steam: `setx NAME value`, then fully restart
+Steam so the game inherits them) and relaunch:
+
+| Variable | Default | Range | Effect |
+| --- | --- | --- | --- |
+| `RUNWAY_MUSIC_MIN_INTERVAL_MS` | `100` | 20–1000 | Minimum spacing between beats (the game uses 100–500 ms per song) |
+| `RUNWAY_MUSIC_SIGMA` | `1.35` | 0.5–5 | Adaptive threshold multiplier; lower = more beats |
+| `RUNWAY_MUSIC_FLUX_FLOOR` | `0.010` | 0.0005–0.2 | Absolute onset floor; lower = quieter hits count |
+| `RUNWAY_MUSIC_RMS_FLOOR` | `0.003` | 0.0002–0.2 | Loudness gate; lower = reacts to quiet passages |
+| `RUNWAY_MUSIC_HISTORY` | `43` | 8–200 | Hops of flux history behind the adaptive threshold |
+| `RUNWAY_MUSIC_TAU_MS` | `200` | 40–2000 | `beatValue` decay time; higher = slower glow falloff |
+| `RUNWAY_MUSIC_HARD_RATIO` | `1.70` | 0.5–10 | Beat strength needed for `onHardBeat` (dome/car/hardBeat mats); lower = more hard pulses |
+| `RUNWAY_MUSIC_BAND_GAIN` | `1.25` | 0.1–6 | Visualizer bar amplitude scaling |
+| `RUNWAY_MUSIC_LEVEL_GAIN` | `1.15` | 0.1–6 | Loudness floor scaling of `beatValue` |
+
+Defaults approximate the shipped `musicParameters` rows: ~100 ms minimum onset
+interval, a threshold a little above the local mean, and a hard/soft split so the
+dome and car only fire on stronger hits while the decor pulses on every beat.
+
 ## Where the game logic lives
 
 The reverse-engineering notes — assets, `radio_C` beat pipeline,

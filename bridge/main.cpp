@@ -37,6 +37,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 
 #include "runway_music_bridge.h"
@@ -51,7 +52,38 @@ using namespace RC;
 
 namespace
 {
-constexpr float kDecayTau = 0.12f;        // seconds; how fast the impulse falls back
+// Runtime tuning, read once from the environment so the feel can be dialled in
+// without rebuilding. `RUNWAY_MUSIC_*` variables are listed in the README.
+struct Tuning
+{
+    float decay_tau = 0.20f;  // seconds; impulse half-life feel
+    float hard_ratio = 1.70f; // beat_strength needed for onHardBeat
+    float band_gain = 1.25f;  // visualizer amplitude scaling
+    float level_gain = 1.15f; // loudness floor scaling
+};
+
+auto tuning() -> const Tuning&
+{
+    static const Tuning value = [] {
+        Tuning out{};
+        auto read = [](const char* name, float fallback, float low, float high) {
+            const char* raw = std::getenv(name);
+            if (!raw || !*raw)
+            {
+                return fallback;
+            }
+            const float parsed = std::strtof(raw, nullptr);
+            return (parsed >= low && parsed <= high) ? parsed : fallback;
+        };
+        const float tau_ms = read("RUNWAY_MUSIC_TAU_MS", 200.0f, 40.0f, 2000.0f);
+        out.decay_tau = tau_ms / 1000.0f;
+        out.hard_ratio = read("RUNWAY_MUSIC_HARD_RATIO", 1.70f, 0.5f, 10.0f);
+        out.band_gain = read("RUNWAY_MUSIC_BAND_GAIN", 1.25f, 0.1f, 6.0f);
+        out.level_gain = read("RUNWAY_MUSIC_LEVEL_GAIN", 1.15f, 0.1f, 6.0f);
+        return out;
+    }();
+    return value;
+}
 constexpr float kMinValue = 1.0f;         // material `beat` default / idle level
 constexpr float kMaxValue = 10.0f;        // matches radio_C's `beatValue = 10`
 constexpr float kSuppressedThreshold = 1.0e6f;
@@ -401,7 +433,7 @@ auto write_display_bands(Unreal::UObject* reactor) -> void
     for (int index = 0; index < count; ++index)
     {
         const float band = g.last_frame.bands[std::min<int>(index, 7)];
-        data[index] = std::clamp(band, 0.0f, 1.0f);
+        data[index] = std::clamp(band * tuning().band_gain, 0.0f, 1.0f);
     }
 }
 
@@ -588,14 +620,16 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
     }
 
     // Decay first, then inject the impulse, so the written peak is exactly 10.
-    float value = kMinValue + (g.value - kMinValue) * std::exp(-delta / kDecayTau);
+    float value = kMinValue + (g.value - kMinValue) * std::exp(-delta / tuning().decay_tau);
     if (fire_beat)
     {
         value = kMaxValue;
     }
     else if (polled == 1)
     {
-        const float level = std::clamp(std::max(frame.rms, frame.peak * 0.5f), 0.0f, 1.0f);
+        const float loudness = std::max(frame.rms, frame.peak * 0.4f);
+        const float level =
+            std::clamp(std::pow(loudness, 0.6f) * tuning().level_gain, 0.0f, 1.0f);
         value = std::max(value, kMinValue + (kMaxValue - kMinValue) * level);
     }
     value = std::clamp(value, kMinValue, kMaxValue);
@@ -630,13 +664,20 @@ auto on_reactor_tick(Unreal::UnrealScriptFunctionCallableContext& context, void*
 
     if (fire_beat)
     {
+        // The game gates soft and hard beats separately: every accepted onset
+        // pulses the soft decor, strong onsets also trigger the hard pulse
+        // (dome, car, hardBeat materials, flipbooks).
+        const bool strong = frame.beat_strength >= tuning().hard_ratio;
         if (auto* soft = reactor->GetFunctionByNameInChain(L"onSoftBeat"))
         {
             reactor->ProcessEvent(soft, nullptr);
         }
-        if (auto* hard = reactor->GetFunctionByNameInChain(L"onHardBeat"))
+        if (strong)
         {
-            reactor->ProcessEvent(hard, nullptr);
+            if (auto* hard = reactor->GetFunctionByNameInChain(L"onHardBeat"))
+            {
+                reactor->ProcessEvent(hard, nullptr);
+            }
         }
     }
 
@@ -837,25 +878,6 @@ public:
             return;
         }
 
-        // Temporary bootstrap diagnostics: proves which lookup works even before
-        // a level containing the reactor has loaded.
-        {
-            static int diag_count = 0;
-            static auto next_diag = std::chrono::steady_clock::now();
-            const auto now = std::chrono::steady_clock::now();
-            if (diag_count < 8 && now >= next_diag)
-            {
-                next_diag = now + std::chrono::seconds(3);
-                ++diag_count;
-                auto* instance = Unreal::UObjectGlobals::FindFirstOf(L"effectsController_C");
-                auto* cls = Unreal::UObjectGlobals::StaticFindObject<Unreal::UClass*>(
-                    nullptr, nullptr, kReactorClassPath);
-                auto* fn = instance ? instance->GetFunctionByNameInChain(L"ReceiveTick") : nullptr;
-                Output::send(STR("[RunwayMusic] diag instance={} class={} fn={} hooked={}\n"),
-                             instance ? 1 : 0, cls ? 1 : 0, fn ? 1 : 0,
-                             g.tick_hook >= 0 ? 1 : 0);
-            }
-        }
         // Fallback in case BeginPlay never reaches us (e.g. a mod already loaded
         // before the first level). Also keeps capture recovery alive.
         static bool logged_update = false;
@@ -934,6 +956,8 @@ extern "C" auto rm_bridge_uninstall(void* mod) -> void
         RC::Output::send(STR("[RunwayMusic] exception during uninstall\n"));
     }
 }
+
+
 
 
 

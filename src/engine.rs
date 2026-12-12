@@ -363,7 +363,7 @@ fn worker_main(init_tx: Sender<Result<(), String>>) {
     SAMPLE_RATE.store(capture.sample_rate(), Ordering::Release);
     CHANNELS.store(u32::from(capture.channels()), Ordering::Release);
 
-    let mut analyzer = Analyzer::new(capture.sample_rate(), AnalyzerConfig::default());
+    let mut analyzer = Analyzer::new(capture.sample_rate(), AnalyzerConfig::from_env());
 
     // Setup is done; unblock `runway_music_start`.
     if init_tx.send(Ok(())).is_err() {
